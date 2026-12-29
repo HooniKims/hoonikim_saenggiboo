@@ -1,18 +1,33 @@
-﻿"use client";
+"use client";
 
 import { useState, useRef, useEffect } from "react";
 import { Plus, Trash2, Upload, Download, Wand2, FileSpreadsheet, Users, UserX, Copy, Check } from "lucide-react";
 import * as XLSX from "xlsx";
 import { writeExcel } from "../../utils/excel";
 import { getCharacterGuideline, getMinimumTargetBytes, getUtf8ByteLength, normalizeTargetBytes, normalizeTargetChars } from "../../utils/textProcessor";
+import { fetchStream, AVAILABLE_MODELS, DEFAULT_MODEL, getModelOptionLabel, isLightweightModel, isNvidiaModel, isFactCheckedUpstageModel, isUpstageModel } from "../../utils/streamFetch";
+import { fetchNvidiaCompletion } from "../../utils/nvidiaFetch";
 import { fetchOpenAICompletion } from "../../utils/openAIFetch";
+import { fetchUpstageCompletion } from "../../utils/upstageFetch";
+import { fetchRepetitionCheck } from "../../utils/repetitionCheck";
 import { useOpenAIKey } from "../../utils/openAIKey";
 import OpenAIKeyControl from "../../components/OpenAIKeyControl";
-import { generateWithSilentValidation } from "../../utils/generationHarness";
-import { runGenerationWithProgress } from "../../utils/generationProgress";
+import StrictFactsToggle from "../../components/StrictFactsToggle";
+import { generateWithSilentValidation, redactForbiddenTerms } from "../../utils/generationHarness";
+import { generateWithLocalSolarFallback, getSolarFallbackNotice } from "../../utils/localSolarFallback";
+import { getGenerationProvider, runGenerationWithProgress } from "../../utils/generationProgress";
 import { fetchSearchContext } from "../../utils/searchContextFetch";
 import { getClubHighSchoolQualityGuidance } from "../../utils/recordQualityGuidance";
-import { limitActivitiesByTargetChars, shouldSelectRandomFourActivities } from "../../utils/activitySelection";
+import { limitActivitiesByTargetChars, mergeNumberedIndividualActivities, shouldSelectRandomFourActivities } from "../../utils/activitySelection";
+
+const getActivityEvidenceTerms = (text) => {
+    const firstClause = String(text || "").trim().replace(/\s+/g, " ").split(/[,.!?]/)[0];
+    const words = firstClause.split(" ").filter(Boolean);
+    return [...new Set([
+        words.slice(0, 2).join(" "),
+        words.slice(0, 3).join(" "),
+    ].filter((term) => term.length >= 2))];
+};
 
 export default function ClubPage() {
     // State
@@ -30,7 +45,9 @@ export default function ClubPage() {
     const [textLength, setTextLength] = useState("1500");
     const [manualLength, setManualLength] = useState("");
     const [isGenerating, setIsGenerating] = useState(false);
+    const [selectedModel, setSelectedModel] = useState(DEFAULT_MODEL);
     const [useWebSearchContext, setUseWebSearchContext] = useState(false);
+    const [useStrictFacts, setUseStrictFacts] = useState(false); // 입력한 활동 내용만으로 작성
     const [copiedId, setCopiedId] = useState(null);
     const fileInputRef = useRef(null);
     const activityInputRefs = useRef([]);
@@ -43,8 +60,16 @@ export default function ClubPage() {
         clearOpenAIKey,
         isOpenAIKeyApplied,
         maskedOpenAIKey,
+        selectedOpenAIModel,
+        setSelectedOpenAIModel,
     } = useOpenAIKey();
-    const generationStatusText = appliedOpenAIKey ? "OpenAI API key를 사용하여 생성 중..." : "OpenAI API key 적용 필요";
+    const isNvidiaSelected = isNvidiaModel(selectedModel);
+    const isUpstageSelected = isUpstageModel(selectedModel);
+    // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 초안과 보정 문장을 각각 입력 사실과 대조함
+    const strictFactMode = useStrictFacts && isFactCheckedUpstageModel(selectedModel);
+    const maxRepairAttempts = isUpstageSelected && !strictFactMode ? 4 : 2;
+    const isLocalFallbackEligible = !isNvidiaSelected && !isUpstageSelected && !appliedOpenAIKey;
+    const generationStatusText = "AI로 생성 중...";
 
     useEffect(() => {
         if (activities.length > prevActivitiesLength.current) {
@@ -223,7 +248,7 @@ export default function ClubPage() {
         return score;
     };
 
-    const generatePrompt = (student, selectedActivities, targetChars, individualActivity = "", searchContext = "") => {
+    const generatePrompt = (student, selectedActivities, targetChars, individualActivity = "", model = "", searchContext = "") => {
         // Perspectives for variety
         const perspectives = [
             '특히 학생의 적극성과 참여도를 중심으로',
@@ -260,7 +285,7 @@ export default function ClubPage() {
         }
 
         const targetBytes = normalizeTargetBytes(textLength, manualLength);
-        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes));
+        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes), { strictFacts: useStrictFacts });
 
         const schoolLevelMap = {
             elementary: "초등학생",
@@ -271,11 +296,37 @@ export default function ClubPage() {
         // 동아리명은 시스템 참고용으로만 전달 (출력에 절대 포함 금지)
         const clubContext = clubName ? `[시스템 참고 - 출력에 절대 포함 금지] 동아리: ${clubName}` : "";
 
-        const totalActivities = selectedActivities.length;
-        const activitiesText = selectedActivities.map((a, i) => `- 활동${i + 1}: ${a}`).join("\n");
+        const mappedActivityEntries = selectedActivities.map((activity, index) => {
+            if (typeof activity === "string") {
+                return {
+                    text: activity.trim(),
+                    originalIndex: index,
+                };
+            }
+            return {
+                text: String(activity.text || "").trim(),
+                originalIndex: Number.isInteger(activity.originalIndex) ? activity.originalIndex : index,
+            };
+        }).filter(entry => entry.text);
+        const {
+            activities: selectedActivityEntries,
+            remainingIndividualActivity,
+        } = mergeNumberedIndividualActivities(mappedActivityEntries, individualActivity);
 
-        const individualActivityText = individualActivity.trim()
-            ? `\n\n[이 학생의 개별 활동 내용]\n${individualActivity}\n(위 개별 활동 내용은 공통 활동을 보강하기 위한 자료입니다. 활동 내용 목록의 순서를 유지하고, 개별 활동 내용을 첫 문장이나 첫 활동처럼 우선 배치하지 않음. 공통 활동 흐름 안에서 필요한 곳에 자연스럽게 통합해 주세요.)`
+        const totalActivities = selectedActivityEntries.length;
+        const activitiesText = selectedActivityEntries.map((entry, i) => {
+            const originalIndexText = entry.originalIndex !== i ? ` (원래 활동${entry.originalIndex + 1})` : "";
+            return `- 활동${i + 1}${originalIndexText}: ${entry.text}`;
+        }).join("\n");
+
+        // 활동별 글자수 할당량 계산 (경량 모델용)
+        const charsPerActivity = totalActivities > 0 ? Math.floor(targetChars / totalActivities) : targetChars;
+        const activityAllocation = selectedActivityEntries.map((entry, i) =>
+            `활동${i + 1}("${entry.text.substring(0, 15)}${entry.text.length > 15 ? '...' : ''}"): 약 ${charsPerActivity}자`
+        ).join(", ");
+
+        const individualActivityText = remainingIndividualActivity.trim()
+            ? `\n\n[이 학생의 개별 활동 내용]\n${remainingIndividualActivity}\n(위 개별 활동 내용은 반드시 최종 본문에 반영해야 하는 학생별 수행 내용입니다. 활동 내용 목록의 순서를 유지하고, 개별 활동 내용을 첫 문장이나 첫 활동처럼 우선 배치하지 않음. 개별 활동의 핵심어와 구체적 수행 내용을 누락하지 않음. 공통 활동 흐름 안에서 필요한 곳에 자연스럽게 통합해 주세요.)`
             : "";
         const searchContextText = searchContext.trim()
             ? `\n\n[학생 개별 활동 내용 기반 웹 검색 보강 자료]\n${searchContext}\n(위 검색 보강 자료는 개별 활동을 정확히 이해하기 위한 배경 자료입니다. 학생이 실제로 입력한 활동과 공통 활동 내용을 우선하고, 검색 자료는 관련 개념·활동 맥락·쟁점 이해를 보강하는 데에만 사용하세요.)`
@@ -284,6 +335,45 @@ export default function ClubPage() {
         const highSchoolQualityText = highSchoolQualityGuidance
             ? `\n\n${highSchoolQualityGuidance}`
             : "";
+
+        const isLightweight_ = isLightweightModel(model || selectedModel);
+
+        if (isLightweight_) {
+            // 경량 모델용: 간결하고 명확한 프롬프트
+            return `동아리 특기사항 본문을 작성하세요.
+
+대상: ${targetLevel}
+${clubContext}
+작성 관점: ${selectedPerspective} 서술하세요.
+첫 문장 시작 방식: ${selectedOpeningStyle}
+
+[활동 내용 - 총 ${totalActivities}개, 모두 반영 필수]
+${activitiesText}${individualActivityText}${searchContextText}
+${highSchoolQualityText}
+
+[활동별 할당량] ${activityAllocation}
+
+[절대금지]
+❌ 동아리명 출력 금지 ("~동아리에서", "~반에서" 등 전부 금지)
+❌ 과거형 금지 (~했음, ~였음, ~되었음, ~하였음, ~보였음 전부 금지)
+❌ 주어 금지 ("학생은", "OO는" 금지)
+❌ 요약/마무리 문장 금지
+❌ '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로' 사용 금지
+
+[필수]
+✅ 현재형 종결어미만 사용: ~함, ~임, ~음, ~보임, ~드러남
+✅ 위 ${totalActivities}개 활동을 모두 다양한 표현으로 서술
+✅ 첫 문장은 반드시 위 [활동 내용]의 활동1 공통 활동으로 시작하고, 개별 활동 내용이나 검색 보강 자료를 첫 활동처럼 앞세우지 않음
+✅ 활동1의 핵심 소재는 유지하되 활동명을 그대로 베껴 시작하지 않음. 첫 문장 시작 방식과 예시 표현을 그대로 복사하지 말고 입력 활동에 맞춰 새 문장으로 자연스럽게 변주
+✅ 줄바꿈 없이 하나의 문단
+✅ 오직 본문만 출력
+
+${lengthInstruction}
+
+[좋은 예시]
+"환경 보전 칠페인 기획 과정에서 자료 조사를 담당하여 통계 데이터를 수집하고 인포그래픽으로 제작함. 활동 후 결과 보고서를 작성하여 팀원들과 공유함."
+`;
+        }
 
         return `당신은 학교생활기록부 동아리 활동 특기사항을 작성하는 교사입니다.
 아래 ${totalActivities}개의 활동 내용을 바탕으로 동아리 세특 본문을 작성하세요.
@@ -303,14 +393,14 @@ ${highSchoolQualityText}
 1. '학생은', 'OO는' 등 주어를 사용하지 않고, 활동 내용부터 바로 서술
 2. [절대금지] 동아리명을 출력에 절대 포함하지 않음 (예: "~동아리에서", "~반에서" 등 금지)
 3. [절대금지] 과거형 표현 금지 (~했음, ~였음, ~되었음, ~하였음, ~보였음). 반드시 현재형 명사 종결어미(~함, ~보임, ~드러남, ~임, ~음)만 사용
-4. 구체적인 활동 과정, 노력, 태도 변화를 중심으로 과정 중심 서술
+4. ${useStrictFacts ? "입력된 활동과 그 행동에서 드러난 역량·태도를 구체적으로 서술" : "구체적인 활동 과정, 노력, 태도 변화를 중심으로 과정 중심 서술"}
 5. 줄바꿈 없이 하나의 문단으로 작성
 6. 입력된 ${totalActivities}개 활동 내용을 모두 빠짐없이 서술하고, 입력에 없는 사건/실험 결과/도서명 등을 추가하지 않음
 7. 첫 문장은 반드시 위 <활동 내용>의 활동1 공통 활동으로 시작하고, [이 학생의 개별 활동 내용]이나 검색 보강 자료를 첫 활동처럼 앞세우지 않음
 8. 활동1의 핵심 소재는 유지하되 활동명을 그대로 베껴 시작하지 않음. 특히 "과학 실험 보고서 작성에서"처럼 고정된 명사구로 시작하지 말고, 첫 문장 시작 방식과 예시 표현을 그대로 복사하지 말고 입력 활동에 맞춰 새 문장으로 다양하게 변주함
 9. 소논문, 특정 성명, 기관명, 상호명은 기재하지 않음
-10. 마지막 문장도 반드시 구체적인 활동 내용 서술로 끝냄
-11. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, 활동의 세부 과정이나 협력 모습을 추가 서술
+10. ${useStrictFacts ? "마지막 문장도 입력 활동에 연결된 의미나 성장 가능성을 구체적으로 서술함" : "마지막 문장도 반드시 구체적인 활동 내용 서술로 끝냄"}
+11. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, ${useStrictFacts ? "입력 활동에 근거한 역량이나 그 활동의 의미를 서술" : "활동의 세부 과정이나 협력 모습을 추가 서술"}
 
 ${lengthInstruction}
 
@@ -343,13 +433,17 @@ ${lengthInstruction}
     };
 
     const generateForStudent = async (student) => {
-        if (!appliedOpenAIKey) {
-            alert("OpenAI API key를 먼저 적용해주세요.");
-            return;
-        }
-
-        const validActivities = activities.filter(a => a.trim() !== "");
-        if (validActivities.length === 0 && !student.individualActivity?.trim()) {
+        const forbiddenTerms = [clubName, student.name];
+        const privateTerms = [student.name];
+        const generationInstructions = redactForbiddenTerms(additionalInstructions, privateTerms);
+        const validActivityEntries = activities
+            .map((activity, originalIndex) => ({
+                text: activity.trim(),
+                originalIndex,
+            }))
+            .filter(entry => entry.text !== "");
+        const validActivities = validActivityEntries.map(entry => entry.text);
+        if (validActivityEntries.length === 0 && !student.individualActivity?.trim()) {
             alert("활동 내용을 입력해주세요.");
             return;
         }
@@ -358,34 +452,41 @@ ${lengthInstruction}
         const targetChars = normalizeTargetChars(textLength, manualLength);
         const minTargetBytes = getMinimumTargetBytes(targetBytes);
 
-        let selectedActivities = [...validActivities];
+        let selectedActivityEntries = [...validActivityEntries];
         const forceRandomFourActivities = shouldSelectRandomFourActivities(additionalInstructions);
 
         // 동아리세특: 조건부 랜덤 셔플
         if (forceRandomFourActivities) {
-            selectedActivities = shuffleArray(validActivities).slice(0, Math.min(4, validActivities.length));
-        } else if (student.individualActivity?.trim() && validActivities.length > 0) {
+            selectedActivityEntries = shuffleArray(validActivityEntries).slice(0, Math.min(4, validActivityEntries.length));
+        } else if (student.individualActivity?.trim() && validActivityEntries.length > 0) {
             // 개별 활동이 있으면 관련성 높은 활동 우선 + 나머지 랜덤
-            selectedActivities = [...validActivities].sort((a, b) => {
-                const scoreA = calculateRelevanceScore(a, student.individualActivity);
-                const scoreB = calculateRelevanceScore(b, student.individualActivity);
+            selectedActivityEntries = [...validActivityEntries].sort((a, b) => {
+                const scoreA = calculateRelevanceScore(a.text, student.individualActivity);
+                const scoreB = calculateRelevanceScore(b.text, student.individualActivity);
                 if (scoreB !== scoreA) return scoreB - scoreA;
                 return Math.random() - 0.5;
             });
         } else if (hasTimeOrder(validActivities)) {
             // 시간 순서 키워드가 있으면 순서 유지 (다양한 표현은 프롬프트로 유도)
-            // selectedActivities = 원래 순서 유지
+            // selectedActivityEntries = 원래 순서 유지
         } else {
             // 순서성 없으면 Fisher-Yates 셔플로 랜덤화
-            selectedActivities = shuffleArray(validActivities);
+            selectedActivityEntries = shuffleArray(validActivityEntries);
         }
 
         // Activity Selection Logic based on Target Chars
-        selectedActivities = limitActivitiesByTargetChars(selectedActivities, targetChars);
+        selectedActivityEntries = limitActivitiesByTargetChars(selectedActivityEntries, targetChars);
         // 350자 초과: 모든 활동 사용
+        const solarRequiredContentGroups = isUpstageSelected || isLocalFallbackEligible
+            ? selectedActivityEntries.map((entry, index) => ({
+                label: `활동${index + 1}`,
+                terms: getActivityEvidenceTerms(entry.text),
+            }))
+            : [];
 
         try {
             updateStudent(student.id, "status", "loading");
+            updateStudent(student.id, "fallbackNotice", "");
             updateStudent(student.id, "progress", "생성 준비 중...");
             let searchContext = "";
             if (useWebSearchContext && student.individualActivity?.trim()) {
@@ -393,8 +494,8 @@ ${lengthInstruction}
                     updateStudent(student.id, "progress", "웹 검색 보강 중...");
                     const searchResult = await fetchSearchContext({
                         subjectName: clubName,
-                        commonActivities: selectedActivities,
-                        individualActivity: student.individualActivity,
+                        commonActivities: selectedActivityEntries.map((entry) => redactForbiddenTerms(entry.text, privateTerms)),
+                        individualActivity: redactForbiddenTerms(student.individualActivity, privateTerms),
                     });
                     searchContext = searchResult.context || "";
                     if (searchResult.query) {
@@ -405,29 +506,81 @@ ${lengthInstruction}
                 }
             }
 
+            const promptModel = isNvidiaSelected || isUpstageSelected ? selectedModel : appliedOpenAIKey ? `openai:${selectedOpenAIModel}` : selectedModel;
             const prompt = generatePrompt(
                 student,
-                selectedActivities,
+                selectedActivityEntries,
                 targetChars,
                 student.individualActivity || "",
+                promptModel,
                 searchContext
             );
-            const generationResult = await generateWithSilentValidation({
-                prompt,
+            const validationOptions = {
                 maxTargetBytes: targetBytes,
                 minTargetBytes,
                 targetChars,
                 mode: "record",
-                forbiddenTerms: [clubName, student.name],
-                maxRepairAttempts: 1,
-                generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
-                    attempt,
-                    previousValidation,
-                    provider: "openai",
-                    setProgress: (message) => updateStudent(student.id, "progress", message),
-                    run: () => fetchOpenAICompletion({ prompt: nextPrompt, additionalInstructions, apiKey: appliedOpenAIKey, targetChars }),
-                }),
+                forbiddenTerms,
+                privateTerms,
+                lengthRepairFacts: [...selectedActivityEntries.map(({ text }) => text), student.individualActivity]
+                    .filter(Boolean).join("\n"),
+                requiredContentGroups: solarRequiredContentGroups,
+                strictFacts: useStrictFacts,
+                checkRepetition: fetchRepetitionCheck,
+            };
+            const runLocalGeneration = (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                attempt,
+                previousValidation,
+                provider: "local",
+                setProgress: (message) => updateStudent(student.id, "progress", message),
+                run: () => fetchStream({ prompt: nextPrompt, additionalInstructions: generationInstructions, model: selectedModel, targetChars, strictFacts: useStrictFacts }),
             });
+            const generationResult = isLocalFallbackEligible
+                ? await generateWithLocalSolarFallback({
+                    prompt,
+                    validationOptions,
+                    localGenerateOnce: runLocalGeneration,
+                    solarGenerateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                        attempt,
+                        previousValidation,
+                        provider: "upstage",
+                        setProgress: (message) => updateStudent(student.id, "progress", message),
+                        run: () => fetchUpstageCompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, targetChars, model: selectedModel, strictFacts: useStrictFacts }),
+                    }),
+                })
+                : await generateWithSilentValidation({
+                    prompt,
+                    acceptLengthOnlyResult: !isUpstageSelected,
+                    preserveTextOnLengthRepair: isUpstageSelected,
+                    preferBestCandidateOnFailure: isUpstageSelected,
+                    stripExpandedGradeLabels: isUpstageSelected,
+                    ...validationOptions,
+                    maxRepairAttempts,
+                    generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                    attempt,
+                    maxRepairAttempts: isUpstageSelected ? maxRepairAttempts : undefined,
+                    previousValidation,
+                    provider: getGenerationProvider({ isNvidiaSelected, isUpstageSelected, hasOpenAIKey: Boolean(appliedOpenAIKey) }),
+                    setProgress: (message) => updateStudent(student.id, "progress", message),
+                    run: () => isNvidiaSelected
+                        ? fetchNvidiaCompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, targetChars, model: selectedModel })
+                        : isUpstageSelected
+                            ? fetchUpstageCompletion({
+                                prompt: nextPrompt,
+                                additionalInstructions: generationInstructions,
+                                targetChars,
+                                model: selectedModel,
+                                sourceFacts: strictFactMode
+                                    ? [...selectedActivityEntries.map((entry) => entry.text), student.individualActivity]
+                                        .map((fact) => redactForbiddenTerms(fact, privateTerms)).filter(Boolean)
+                                    : undefined,
+                                strictFacts: useStrictFacts,
+                            })
+                        : appliedOpenAIKey
+                            ? fetchOpenAICompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, apiKey: appliedOpenAIKey, targetChars, model: selectedOpenAIModel })
+                            : fetchStream({ prompt: nextPrompt, additionalInstructions: generationInstructions, model: selectedModel, targetChars, strictFacts: useStrictFacts }),
+                    }),
+                });
 
             if (generationResult.repaired) {
                 console.log(`[내부 검증] 학생 ${student.id}: ${generationResult.attempts}회 시도 후 규칙 보정`);
@@ -437,6 +590,7 @@ ${lengthInstruction}
             }
 
             const result = generationResult.text;
+            updateStudent(student.id, "fallbackNotice", getSolarFallbackNotice(generationResult));
             updateStudent(student.id, "result", result);
             updateStudent(student.id, "status", "success");
             updateStudent(student.id, "progress", "");
@@ -737,6 +891,8 @@ ${lengthInstruction}
                                 </span>
                             </label>
 
+                            <StrictFactsToggle checked={useStrictFacts} onChange={setUseStrictFacts} />
+
                             <div className="flex gap-2">
                                 <button
                                     onClick={generateAll}
@@ -766,6 +922,19 @@ ${lengthInstruction}
                         </div>
 
                         <div className="flex flex-col gap-3">
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                                <label className="form-label">AI 모델</label>
+                                <select
+                                    value={selectedModel}
+                                    onChange={(e) => setSelectedModel(e.target.value)}
+                                    className="form-select"
+                                >
+                                    {AVAILABLE_MODELS.map((m) => (
+                                        <option key={m.id} value={m.id}>{getModelOptionLabel(m)}</option>
+                                    ))}
+                                </select>
+                            </div>
+
                             <OpenAIKeyControl
                                 openAIKeyInput={openAIKeyInput}
                                 setOpenAIKeyInput={setOpenAIKeyInput}
@@ -773,6 +942,9 @@ ${lengthInstruction}
                                 clearOpenAIKey={clearOpenAIKey}
                                 isOpenAIKeyApplied={isOpenAIKeyApplied}
                                 maskedOpenAIKey={maskedOpenAIKey}
+                                selectedOpenAIModel={selectedOpenAIModel}
+                                setSelectedOpenAIModel={setSelectedOpenAIModel}
+                                usesUpstageModel={isUpstageSelected}
                             />
                         </div>
                     </div>
@@ -936,6 +1108,12 @@ ${lengthInstruction}
                                                 )}
                                             </button>
                                         </div>
+                                    )}
+
+                                    {student.result && student.fallbackNotice && (
+                                        <p className="fallback-notice" role="status">
+                                            {student.fallbackNotice}
+                                        </p>
                                     )}
                                 </div>
                             </div>

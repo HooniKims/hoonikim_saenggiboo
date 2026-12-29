@@ -4,14 +4,21 @@ import { useState, useRef } from "react";
 import { Trash2, Download, Wand2, Users, UserX, Copy, Check } from "lucide-react";
 import * as XLSX from "xlsx";
 import { writeExcel } from "../../utils/excel";
-import { getCharacterGuideline, getMinimumTargetBytes, getUtf8ByteLength, normalizeTargetBytes, normalizeTargetChars } from "../../utils/textProcessor";
+import { getCharacterGuideline, getMinimumTargetBytes, getUtf8ByteLength } from "../../utils/textProcessor";
+import { fetchStream, AVAILABLE_MODELS, DEFAULT_MODEL, getModelOptionLabel, isNvidiaModel, isFactCheckedUpstageModel, isUpstageModel } from "../../utils/streamFetch";
+import { fetchNvidiaCompletion } from "../../utils/nvidiaFetch";
 import { fetchOpenAICompletion } from "../../utils/openAIFetch";
+import { fetchUpstageCompletion } from "../../utils/upstageFetch";
+import { fetchRepetitionCheck } from "../../utils/repetitionCheck";
 import { useOpenAIKey } from "../../utils/openAIKey";
 import OpenAIKeyControl from "../../components/OpenAIKeyControl";
-import { generateWithSilentValidation } from "../../utils/generationHarness";
-import { runGenerationWithProgress } from "../../utils/generationProgress";
+import StrictFactsToggle from "../../components/StrictFactsToggle";
+import { generateWithSilentValidation, redactForbiddenTerms } from "../../utils/generationHarness";
+import { generateWithLocalSolarFallback, getSolarFallbackNotice } from "../../utils/localSolarFallback";
+import { getGenerationProvider, runGenerationWithProgress } from "../../utils/generationProgress";
 import { fetchSearchContext } from "../../utils/searchContextFetch";
 import { getBehaviorHighSchoolQualityGuidance } from "../../utils/recordQualityGuidance";
+import { getBehaviorLengthTargets } from "../../utils/behaviorLength";
 
 export default function BehaviorPage() {
     // State
@@ -23,10 +30,12 @@ export default function BehaviorPage() {
     const [students, setStudents] = useState([{ id: 1, name: "", observation: "", result: "", status: "idle", progress: "" }]);
     const [schoolLevel, setSchoolLevel] = useState("middle");
     const [additionalInstructions, setAdditionalInstructions] = useState("");
-    const [textLength, setTextLength] = useState("1500");
+    const [textLength, setTextLength] = useState("900");
     const [manualLength, setManualLength] = useState("");
     const [isGenerating, setIsGenerating] = useState(false);
+    const [selectedModel, setSelectedModel] = useState(DEFAULT_MODEL);
     const [useWebSearchContext, setUseWebSearchContext] = useState(false);
+    const [useStrictFacts, setUseStrictFacts] = useState(false); // 입력한 활동 내용만으로 작성
     const [copiedId, setCopiedId] = useState(null);
     const fileInputRef = useRef(null);
     const {
@@ -37,8 +46,16 @@ export default function BehaviorPage() {
         clearOpenAIKey,
         isOpenAIKeyApplied,
         maskedOpenAIKey,
+        selectedOpenAIModel,
+        setSelectedOpenAIModel,
     } = useOpenAIKey();
-    const generationStatusText = appliedOpenAIKey ? "OpenAI API key를 사용하여 생성 중..." : "OpenAI API key 적용 필요";
+    const isNvidiaSelected = isNvidiaModel(selectedModel);
+    const isUpstageSelected = isUpstageModel(selectedModel);
+    // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 초안과 보정 문장을 각각 입력 사실과 대조함
+    const strictFactMode = useStrictFacts && isFactCheckedUpstageModel(selectedModel);
+    const maxRepairAttempts = isUpstageSelected && !strictFactMode ? 4 : 2;
+    const isLocalFallbackEligible = !isNvidiaSelected && !isUpstageSelected && !appliedOpenAIKey;
+    const generationStatusText = "AI로 생성 중...";
 
     // Auto-resize textarea
     const adjustTextareaHeight = (element) => {
@@ -191,7 +208,7 @@ export default function BehaviorPage() {
 
     // 생성 결과 검증과 후처리는 generationHarness에서 내부 처리됨
 
-    const generatePrompt = (student, targetChars, searchContext = "") => {
+    const generatePrompt = (student, targetChars, targetBytes, searchContext = "") => {
         let minChar, maxChar;
         if (targetChars === 200) {
             minChar = 150; maxChar = 200;
@@ -203,8 +220,7 @@ export default function BehaviorPage() {
         }
 
         // 글자수 지침은 공통 유틸에서 생성
-        const targetBytes = normalizeTargetBytes(textLength, manualLength);
-        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes));
+        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes), { strictFacts: useStrictFacts });
         const observationText = student.observation ? `학생 행동 관찰 내용: ${student.observation}` : "학생 행동 관찰 내용: 일반적인 모범 학생의 특성 (구체적인 입력 없음)";
         const searchContextText = searchContext.trim()
             ? `\n\n[행동 관찰 내용 기반 웹 검색 보강 자료]\n${searchContext}\n(위 검색 보강 자료는 입력된 행동 관찰 내용을 정확히 이해하기 위한 배경 자료입니다. 학생에게 실제로 입력된 관찰 내용을 우선하고, 검색 자료는 인성 요소·공동체 역량·지도 관점 이해를 보강하는 데에만 사용하세요.)`
@@ -223,10 +239,11 @@ ${highSchoolQualityText}
 
 <작성 규칙>
 1. '학생은', 'OO는' 등 주어를 사용하지 않고, 행동 특성과 에피소드부터 바로 서술
-2. 배려, 나눔, 협력, 타인 존중, 갈등 관리 등 인성 요소와 잠재력을 구체적 사례 중심으로 서술
-3. 단순 나열을 피하고, 일년 동안의 긍정적인 변화와 성장을 보여줄 것
-4. 부정적으로 보일 수 있는 특성도 반드시 긍정적이고 발전 가능성이 느껴지는 표현으로 전환 
-   (예: 내성적→신중함, 느림→꼼꼼함, 말수적음→경청함, 등)
+2. ${useStrictFacts ? "입력된 행동에서 드러나는 인성 요소와 잠재력을 서술" : "배려, 나눔, 협력, 타인 존중, 갈등 관리 등 인성 요소와 잠재력을 구체적 사례 중심으로 서술"}
+3. ${useStrictFacts ? "단순 나열을 피하고, 행동이 학교생활에서 갖는 의미나 성장 가능성을 서술" : "단순 나열을 피하고, 일년 동안의 긍정적인 변화와 성장을 보여줄 것"}
+4. ${useStrictFacts
+        ? "관찰 기록에 변화가 있으면 전후 행동과 시기를 그대로 쓰고, 그 의미는 발전 가능성으로 해석함"
+        : "부정적으로 보일 수 있는 특성도 반드시 긍정적이고 발전 가능성이 느껴지는 표현으로 전환 \n   (예: 내성적→신중함, 느림→꼼꼼함, 말수적음→경청함, 등)"}
 5. 어떠한 경우에도 부정적 표현("~하지만", "~임에도", "부족하다" 등)은 사용하지 않음
 6. 특정 성명, 기관명, 상호명 등은 기재하지 않음
 7. 줄바꿈 없이 하나의 문단으로 작성
@@ -245,22 +262,19 @@ ${lengthInstruction}
     };
 
     const generateForStudent = async (student) => {
-        if (!appliedOpenAIKey) {
-            alert("OpenAI API key를 먼저 적용해주세요.");
+        const forbiddenTerms = [student.name];
+        const privateTerms = [student.name];
+        const generationInstructions = redactForbiddenTerms(additionalInstructions, privateTerms);
+        if (useStrictFacts && !redactForbiddenTerms(student.observation, privateTerms).trim()) {
+            alert(`학생 ${student.id}의 행동 관찰 내용을 입력해 주세요.`);
             return;
         }
 
-        // For behavior, we allow generation even if observation is empty (using default prompt)
-        // But let's require at least some input if the user wants specific results.
-        // However, to be consistent with "AI generation", we can generate generic good behavior if empty.
-        // Let's stick to the prompt logic which handles empty observation.
-
-        const targetBytes = normalizeTargetBytes(textLength, manualLength);
-        const targetChars = normalizeTargetChars(textLength, manualLength);
-        const minTargetBytes = getMinimumTargetBytes(targetBytes);
+        const { targetBytes, targetChars, minTargetBytes } = getBehaviorLengthTargets(textLength, manualLength);
 
         try {
             updateStudent(student.id, "status", "loading");
+            updateStudent(student.id, "fallbackNotice", "");
             updateStudent(student.id, "progress", "생성 준비 중...");
             let searchContext = "";
             if (useWebSearchContext && student.observation?.trim()) {
@@ -269,7 +283,7 @@ ${lengthInstruction}
                     const searchResult = await fetchSearchContext({
                         subjectName: "행동특성 및 종합의견",
                         commonActivities: [],
-                        individualActivity: student.observation,
+                        individualActivity: redactForbiddenTerms(student.observation, privateTerms),
                     });
                     searchContext = searchResult.context || "";
                     if (searchResult.query) {
@@ -280,23 +294,68 @@ ${lengthInstruction}
                 }
             }
 
-            const prompt = generatePrompt(student, targetChars, searchContext);
-            const generationResult = await generateWithSilentValidation({
-                prompt,
+            const prompt = generatePrompt(student, targetChars, targetBytes, searchContext);
+            const validationOptions = {
                 maxTargetBytes: targetBytes,
                 minTargetBytes,
                 targetChars,
                 mode: "record",
-                forbiddenTerms: [student.name],
-                maxRepairAttempts: 1,
-                generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
-                    attempt,
-                    previousValidation,
-                    provider: "openai",
-                    setProgress: (message) => updateStudent(student.id, "progress", message),
-                    run: () => fetchOpenAICompletion({ prompt: nextPrompt, additionalInstructions, apiKey: appliedOpenAIKey, targetChars }),
-                }),
+                forbiddenTerms,
+                privateTerms,
+                lengthRepairFacts: student.observation,
+                strictFacts: useStrictFacts,
+                checkRepetition: fetchRepetitionCheck,
+            };
+            const runLocalGeneration = (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                attempt,
+                previousValidation,
+                provider: "local",
+                setProgress: (message) => updateStudent(student.id, "progress", message),
+                run: () => fetchStream({ prompt: nextPrompt, additionalInstructions: generationInstructions, model: selectedModel, targetChars, strictFacts: useStrictFacts }),
             });
+            const generationResult = isLocalFallbackEligible
+                ? await generateWithLocalSolarFallback({
+                    prompt,
+                    validationOptions,
+                    localGenerateOnce: runLocalGeneration,
+                    solarGenerateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                        attempt,
+                        previousValidation,
+                        provider: "upstage",
+                        setProgress: (message) => updateStudent(student.id, "progress", message),
+                        run: () => fetchUpstageCompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, targetChars, model: selectedModel, strictFacts: useStrictFacts }),
+                    }),
+                })
+                : await generateWithSilentValidation({
+                    prompt,
+                    acceptLengthOnlyResult: !isUpstageSelected,
+                    preserveTextOnLengthRepair: isUpstageSelected,
+                    preferBestCandidateOnFailure: isUpstageSelected,
+                    stripExpandedGradeLabels: isUpstageSelected,
+                    ...validationOptions,
+                    maxRepairAttempts,
+                    generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                    attempt,
+                    maxRepairAttempts: isUpstageSelected ? maxRepairAttempts : undefined,
+                    previousValidation,
+                    provider: getGenerationProvider({ isNvidiaSelected, isUpstageSelected, hasOpenAIKey: Boolean(appliedOpenAIKey) }),
+                    setProgress: (message) => updateStudent(student.id, "progress", message),
+                    run: () => isNvidiaSelected
+                        ? fetchNvidiaCompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, targetChars, model: selectedModel })
+                        : isUpstageSelected
+                            ? fetchUpstageCompletion({
+                                prompt: nextPrompt,
+                                additionalInstructions: generationInstructions,
+                                targetChars,
+                                model: selectedModel,
+                                sourceFacts: strictFactMode ? [redactForbiddenTerms(student.observation, privateTerms)] : undefined,
+                                strictFacts: useStrictFacts,
+                            })
+                        : appliedOpenAIKey
+                            ? fetchOpenAICompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, apiKey: appliedOpenAIKey, targetChars, model: selectedOpenAIModel })
+                            : fetchStream({ prompt: nextPrompt, additionalInstructions: generationInstructions, model: selectedModel, targetChars, strictFacts: useStrictFacts }),
+                    }),
+                });
 
             if (generationResult.repaired) {
                 console.log(`[내부 검증] 학생 ${student.id}: ${generationResult.attempts}회 시도 후 규칙 보정`);
@@ -306,6 +365,7 @@ ${lengthInstruction}
             }
 
             const result = generationResult.text;
+            updateStudent(student.id, "fallbackNotice", getSolarFallbackNotice(generationResult));
             updateStudent(student.id, "result", result);
             updateStudent(student.id, "status", "success");
             updateStudent(student.id, "progress", "");
@@ -466,8 +526,7 @@ ${lengthInstruction}
                                 onChange={(e) => setTextLength(e.target.value)}
                                 className="form-select"
                             >
-                                <option value="1500">1500byte (한글 약 490자)</option>
-                                <option value="1000">1000byte (한글 약 333자)</option>
+                                <option value="900">900byte (한글 약 350자)</option>
                                 <option value="600">600byte (한글 약 200자)</option>
                                 <option value="manual">직접 입력</option>
                             </select>
@@ -476,7 +535,8 @@ ${lengthInstruction}
                                     type="number"
                                     value={manualLength}
                                     onChange={(e) => setManualLength(e.target.value)}
-                                    placeholder="글자수 입력"
+                                    placeholder="byte 수 입력 (최대 900)"
+                                    max="900"
                                     className="form-input mt-2"
                                 />
                             )}
@@ -534,6 +594,21 @@ ${lengthInstruction}
                             </span>
                         </label>
 
+                        <StrictFactsToggle checked={useStrictFacts} onChange={setUseStrictFacts} />
+
+                        <div className="form-group" style={{ marginBottom: 0 }}>
+                            <label className="form-label">AI 모델</label>
+                            <select
+                                value={selectedModel}
+                                onChange={(e) => setSelectedModel(e.target.value)}
+                                className="form-select"
+                            >
+                                {AVAILABLE_MODELS.map((m) => (
+                                    <option key={m.id} value={m.id}>{getModelOptionLabel(m)}</option>
+                                ))}
+                            </select>
+                        </div>
+
                         <OpenAIKeyControl
                             openAIKeyInput={openAIKeyInput}
                             setOpenAIKeyInput={setOpenAIKeyInput}
@@ -541,6 +616,9 @@ ${lengthInstruction}
                             clearOpenAIKey={clearOpenAIKey}
                             isOpenAIKeyApplied={isOpenAIKeyApplied}
                             maskedOpenAIKey={maskedOpenAIKey}
+                            selectedOpenAIModel={selectedOpenAIModel}
+                            setSelectedOpenAIModel={setSelectedOpenAIModel}
+                            usesUpstageModel={isUpstageSelected}
                         />
 
                         <div className="flex gap-2">
@@ -726,6 +804,12 @@ ${lengthInstruction}
                                                 )}
                                             </button>
                                         </div>
+                                    )}
+
+                                    {student.result && student.fallbackNotice && (
+                                        <p className="fallback-notice" role="status">
+                                            {student.fallbackNotice}
+                                        </p>
                                     )}
                                 </div>
                             </div>

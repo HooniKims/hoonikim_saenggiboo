@@ -1,98 +1,78 @@
-import { DEFAULT_OPENAI_MODEL } from "../../../utils/openAIFetch.js";
-import { getMaxTokensForTargetChars } from "../../../utils/textProcessor.js";
-
-const OPENAI_API_URL = "https://api.openai.com/v1/chat/completions";
-
-function buildSystemMessage(additionalInstructions) {
-    let systemMessage = "선생님을 돕는 전문가로서 학생들의 학교생활기록부와 가정통신문 작성을 도와줍니다.";
-    if (additionalInstructions) {
-        systemMessage += `\n\n【최우선 지침】\n아래 사용자 추가 지침은 기본 작성 규칙보다 우선합니다. 충돌 시 사용자 추가 지침을 우선 적용하세요.\n${additionalInstructions}`;
-    }
-    return systemMessage;
-}
-
-function buildUserMessage(prompt, additionalInstructions) {
-    if (!additionalInstructions?.trim()) return prompt;
-    const instruction = additionalInstructions.trim();
-    return `[최우선 규칙] 다음 사용자 추가 지침을 반드시 지켜서 작성하라: ${instruction}
-
-${prompt}
-
-[다시 한번 강조] 위 본문 작성 시 반드시 적용할 사용자 추가 지침: ${instruction}`;
-}
-
-function extractContent(data) {
-    if (typeof data?.output_text === "string") {
-        return data.output_text.trim();
-    }
-    if (Array.isArray(data?.output)) {
-        return data.output
-            .flatMap((item) => item.content || [])
-            .map((part) => part.text || "")
-            .join("")
-            .trim();
-    }
-    const content = data?.choices?.[0]?.message?.content;
-    if (Array.isArray(content)) {
-        return content.map((part) => part.text || "").join("").trim();
-    }
-    return (content || "").trim();
-}
-
-function getOpenAIMaxCompletionTokens(targetChars) {
-    const baseTokens = getMaxTokensForTargetChars(targetChars);
-    return Math.max(4096, Math.min(8192, baseTokens * 4));
-}
+import { DEFAULT_LOCAL_MODEL, getLetterSystemMessage, getLocalLLMRequestHeaders, getLocalModelConfig, getMaxTokensForLocalModel } from "../../../utils/streamFetch.js";
 
 export async function POST(req) {
     try {
         const body = await req.json();
-        const { prompt, additionalInstructions, apiKey, targetChars } = body;
+        const { prompt, additionalInstructions, targetChars, outputType = "record" } = body;
+        const maxTokens = getMaxTokensForLocalModel(DEFAULT_LOCAL_MODEL, targetChars);
+        const modelConfig = getLocalModelConfig(DEFAULT_LOCAL_MODEL);
 
-        if (!apiKey?.trim()) {
-            return Response.json({ error: "OpenAI API key가 필요합니다." }, { status: 400 });
-        }
-        if (!prompt?.trim()) {
-            return Response.json({ error: "생성할 프롬프트가 비어 있습니다." }, { status: 400 });
+        const localApiUrl = modelConfig.apiUrl;
+        const localApiKey = modelConfig.apiKey;
+
+        console.log("[DEBUG] LOCAL_LLM_API_URL:", localApiUrl);
+        console.log("[DEBUG] LOCAL_LLM_API_KEY exists:", !!localApiKey);
+
+        if (!localApiUrl) {
+            return Response.json(
+                { error: "로컬 LLM API URL이 설정되지 않았습니다." },
+                { status: 500 }
+            );
         }
 
-        const response = await fetch(OPENAI_API_URL, {
+        // 메시지 구성
+        let systemMessage = outputType === "letter"
+            ? getLetterSystemMessage()
+            : "선생님을 돕는 전문가로서 학생들의 학교생활기록부 작성을 도와줍니다.";
+        if (additionalInstructions) {
+            systemMessage += `\n\n【🚨 최우선 지침】\n${additionalInstructions}`;
+        }
+
+        // 단순 비스트리밍 요청 (디버깅용)
+        const apiUrl = `${localApiUrl}/v1/chat/completions`;
+        console.log("[DEBUG] Calling:", apiUrl);
+
+        const headers = getLocalLLMRequestHeaders(modelConfig);
+
+        const apiResponse = await fetch(apiUrl, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${apiKey.trim()}`,
-            },
+            headers,
             body: JSON.stringify({
-                model: DEFAULT_OPENAI_MODEL,
+                model: modelConfig.apiModel,
                 messages: [
-                    { role: "system", content: buildSystemMessage(additionalInstructions) },
-                    { role: "user", content: buildUserMessage(prompt, additionalInstructions) },
+                    { role: "system", content: systemMessage },
+                    { role: "user", content: prompt },
                 ],
-                max_completion_tokens: getOpenAIMaxCompletionTokens(targetChars),
-                reasoning_effort: "minimal",
+                temperature: 0.7,
+                max_tokens: maxTokens,
+                reasoning_effort: "none",
+                stream: false,
             }),
         });
 
-        const rawText = await response.text();
-        let data = {};
-        try {
-            data = rawText ? JSON.parse(rawText) : {};
-        } catch {
-            data = { error: { message: rawText } };
+        console.log("[DEBUG] Response status:", apiResponse.status);
+
+        if (!apiResponse.ok) {
+            const errorText = await apiResponse.text();
+            console.error("[DEBUG] API Error:", errorText);
+            return Response.json(
+                { error: `로컬 LLM API 오류 (${apiResponse.status}): ${errorText}` },
+                { status: 500 }
+            );
         }
 
-        if (!response.ok) {
-            const message = data?.error?.message || "OpenAI API 요청에 실패했습니다.";
-            return Response.json({ error: `OpenAI API 오류 (${response.status}): ${message}` }, { status: response.status });
-        }
+        const data = await apiResponse.json();
+        console.log("[DEBUG] Response received, choices:", data.choices?.length);
 
-        const content = extractContent(data);
-        if (!content) {
-            return Response.json({ error: "OpenAI API 응답에서 생성 텍스트를 찾지 못했습니다." }, { status: 502 });
-        }
+        const content = data.choices?.[0]?.message?.content || "";
 
-        return Response.json({ result: content, model: DEFAULT_OPENAI_MODEL });
+        return Response.json({ result: content });
+
     } catch (error) {
-        return Response.json({ error: `서버 오류: ${error.message}` }, { status: 500 });
+        console.error("[DEBUG] Catch error:", error.message, error.cause);
+        return Response.json(
+            { error: `서버 오류: ${error.message}` },
+            { status: 500 }
+        );
     }
 }

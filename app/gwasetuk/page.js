@@ -1,19 +1,58 @@
-﻿"use client";
+"use client";
 
 import { useState, useRef, useEffect } from "react";
 import { Plus, Trash2, Upload, Download, Wand2, FileSpreadsheet, Users, UserX, Copy, Check } from "lucide-react";
 import * as XLSX from "xlsx";
 import { writeExcel } from "../../utils/excel";
 import { getCharacterGuideline, getMinimumTargetBytes, getUtf8ByteLength, normalizeTargetBytes, normalizeTargetChars } from "../../utils/textProcessor";
+import { fetchStream, AVAILABLE_MODELS, DEFAULT_MODEL, getModelOptionLabel, isLightweightModel, isNvidiaModel, isFactCheckedUpstageModel, isUpstageModel } from "../../utils/streamFetch";
+import { fetchNvidiaCompletion } from "../../utils/nvidiaFetch";
 import { fetchOpenAICompletion } from "../../utils/openAIFetch";
+import { fetchUpstageCompletion } from "../../utils/upstageFetch";
+import { fetchRepetitionCheck } from "../../utils/repetitionCheck";
 import { useOpenAIKey } from "../../utils/openAIKey";
 import OpenAIKeyControl from "../../components/OpenAIKeyControl";
-import { generateWithSilentValidation } from "../../utils/generationHarness";
-import { runGenerationWithProgress } from "../../utils/generationProgress";
+import StrictFactsToggle from "../../components/StrictFactsToggle";
+import { generateWithSilentValidation, redactForbiddenTerms } from "../../utils/generationHarness";
+import { generateWithLocalSolarFallback, getSolarFallbackNotice } from "../../utils/localSolarFallback";
+import { getGenerationProvider, runGenerationWithProgress } from "../../utils/generationProgress";
 import { fetchSearchContext } from "../../utils/searchContextFetch";
-import { limitActivitiesByTargetChars, shouldSelectRandomFourActivities } from "../../utils/activitySelection";
+import { limitActivitiesByTargetChars, mergeNumberedIndividualActivities, shouldSelectRandomFourActivities } from "../../utils/activitySelection";
+import { parseGwasetukExcelRows } from "../../utils/gwasetukExcelImport";
 
-const GRADE_OPTIONS = ["A", "B", "C"];
+const GRADE_OPTIONS = ["A", "B", "C", "D", "E"];
+// 등급별 증거어: 등급 간 부분문자열 중첩이 없어야 하고(C ⊄ D ⊄ E),
+// D/E는 긍정 문장에 섞여도 매칭되는 중립 명사구 대신 극성이 내장된 구절만 사용함
+// (예전 "기본 요건"·"개별 지도"는 칭찬 문장 안에서도 검증을 통과시켜 톤 역전을 놓쳤음)
+const SOLAR_GRADE_EVIDENCE = {
+    A: ["돋보", "뛰어남", "높은 수준", "탁월"],
+    B: ["안정적으로 수행", "핵심 내용을 이해", "충실히 수행", "결과를 완성", "잘 해냄"],
+    C: ["연습이 요구", "연습이 더해지면", "익혀 가는 과정", "높일 여지", "향상이 기대"],
+    D: ["반복적인 안내", "지속적인 교사 지원", "다시 확인할 필요", "적용에 어려움"],
+    E: ["기본 요건을 충족하는 데 어려움", "매우 많은 보완이 요구", "지속적인 개별 지도", "기초 학습 지원이 필요", "절차부터 다시 익힐"],
+};
+// 기본(분량 채우기) 모드의 A 등급은 주도적 탐구·심화 질문처럼 수행을 확장하는 표현을 쓴다.
+// '입력한 활동만으로 작성'을 체크하면 새 행동을 암시하지 않는 평가 표현(SOLAR_GRADE_EVIDENCE.A)만 쓴다.
+const FILL_A_GRADE_EVIDENCE = ["주도적으로 탐구", "심화 질문", "높은 수준", "새로운 관점", "구체적 성과", "돋보"];
+const getGradeEvidence = (grade, strictFacts) => (
+    grade === "A" && !strictFacts ? FILL_A_GRADE_EVIDENCE : SOLAR_GRADE_EVIDENCE[grade]
+);
+// 활동별 프롬프트 지침용: 해당 등급 서술에서 쓰면 안 되는 다른 등급의 대표 표현
+const GRADE_TONE_AVOID = {
+    A: ["보완이 필요", "연습이 요구", "어려움이 큼", "반복적인 안내", "개별 지도"],
+    B: ["주도적", "돋보임", "탁월", "보완이 필요", "어려움이 큼", "개별 지도"],
+    C: ["매우 많은 보완", "지속적인 개별 지도", "기초 학습 지원", "반복적인 안내", "기본 요건", "도달하지 못", "미흡", "부족", "주도적", "돋보임", "탁월"],
+    D: ["매우 많은 보완", "기본 요건", "절차부터 다시", "주도적", "돋보임", "탁월"],
+    E: ["주도적", "돋보임", "탁월", "높은 수준", "뛰어남", "심화"],
+};
+const getActivityEvidenceTerms = (text) => {
+    const firstClause = String(text || "").trim().replace(/\s+/g, " ").split(/[,.!?]/)[0];
+    const words = firstClause.split(" ").filter(Boolean);
+    return [...new Set([
+        words.slice(0, 2).join(" "),
+        words.slice(0, 3).join(" "),
+    ].filter((term) => term.length >= 2))];
+};
 
 const normalizeActivityGrades = (grades = [], activityCount = 1, fallbackGrade = "A") => {
     const safeCount = Math.max(1, activityCount);
@@ -62,10 +101,13 @@ export default function GwasetukPage() {
     const [textLength, setTextLength] = useState("1500"); // 1500, 1000, 600, manual
     const [manualLength, setManualLength] = useState("");
     const [isGenerating, setIsGenerating] = useState(false);
+    const [selectedModel, setSelectedModel] = useState(DEFAULT_MODEL);
     const [useWebSearchContext, setUseWebSearchContext] = useState(false);
+    const [useStrictFacts, setUseStrictFacts] = useState(false); // 입력한 활동 내용만으로 작성
     const [copiedId, setCopiedId] = useState(null);
     const fileInputRef = useRef(null);
     const activityInputRefs = useRef([]);
+    const resultTextareaRefs = useRef({});
     const prevActivitiesLength = useRef(activities.length);
     const {
         openAIKeyInput,
@@ -75,14 +117,19 @@ export default function GwasetukPage() {
         clearOpenAIKey,
         isOpenAIKeyApplied,
         maskedOpenAIKey,
+        selectedOpenAIModel,
+        setSelectedOpenAIModel,
     } = useOpenAIKey();
-    const generationStatusText = appliedOpenAIKey ? "OpenAI API key를 사용하여 생성 중..." : "OpenAI API key 적용 필요";
+    const isNvidiaSelected = isNvidiaModel(selectedModel);
+    const isUpstageSelected = isUpstageModel(selectedModel);
+    const isLocalFallbackEligible = !isNvidiaSelected && !isUpstageSelected && !appliedOpenAIKey;
+    const generationStatusText = "AI로 생성 중...";
 
     useEffect(() => {
         setStudents(prevStudents => {
             let changed = false;
             const nextStudents = prevStudents.map(student => {
-                const activityGrades = normalizeActivityGrades(student.activityGrades, activities.length, student.grade);
+                const activityGrades = normalizeActivityGrades(student.activityGrades, activities.length, "A");
                 if (areSameGrades(activityGrades, student.activityGrades || [])) {
                     return student;
                 }
@@ -93,6 +140,17 @@ export default function GwasetukPage() {
         });
     }, [activities.length]);
 
+    // Auto-resize textarea
+    const adjustTextareaHeight = (element) => {
+        if (element) {
+            const maxHeight = 560;
+            element.style.height = "auto";
+            const requiredHeight = element.scrollHeight + 2;
+            element.style.height = Math.min(requiredHeight, maxHeight) + "px";
+            element.style.overflowY = requiredHeight > maxHeight ? "auto" : "hidden";
+        }
+    };
+
     useEffect(() => {
         if (activities.length > prevActivitiesLength.current) {
             const lastIndex = activities.length - 1;
@@ -101,13 +159,9 @@ export default function GwasetukPage() {
         prevActivitiesLength.current = activities.length;
     }, [activities]);
 
-    // Auto-resize textarea
-    const adjustTextareaHeight = (element) => {
-        if (element) {
-            element.style.height = "auto";
-            element.style.height = element.scrollHeight + "px";
-        }
-    };
+    useEffect(() => {
+        students.forEach((student) => adjustTextareaHeight(resultTextareaRefs.current[student.id]));
+    }, [students]);
 
     // Handlers
     const updateStudentList = (count) => {
@@ -156,71 +210,23 @@ export default function GwasetukPage() {
             const ws = wb.Sheets[wsname];
             const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
 
-            let nameColIndex = -1;
-            let activityColIndex = -1;
-            let headerRowIndex = -1;
-
-            // 1. Find the header row, "성명" column, and "활동 내용" column
-            for (let i = 0; i < data.length; i++) {
-                const row = data[i];
-                // 헤더 행의 모든 열 이름 출력 (디버깅용)
-                if (i === 0) {
-                    console.log("[엑셀 파싱] 헤더 행:", row.map((cell, idx) => `[${idx}]${String(cell).trim()}`).join(" | "));
-                }
-                for (let j = 0; j < row.length; j++) {
-                    const cellValue = String(row[j]).trim().replace(/\s/g, ""); // Remove spaces
-                    if (cellValue === "성명" || cellValue === "이름") {
-                        nameColIndex = j;
-                        headerRowIndex = i;
-                    }
-                    // 활동 내용 열 인식: 다양한 키워드 지원 (세부능력 및 특기사항 포함)
-                    if (cellValue.includes("활동") || cellValue.includes("내용") ||
-                        cellValue.includes("관찰내용") || cellValue.includes("관찰기록") ||
-                        cellValue.includes("세부능력") || cellValue.includes("특기사항") ||
-                        cellValue.includes("세특") || cellValue.includes("개별활동")) {
-                        activityColIndex = j;
-                    }
-                }
-                if (nameColIndex !== -1) break;
-            }
-
-            console.log(`[엑셀 파싱] nameColIndex: ${nameColIndex} activityColIndex: ${activityColIndex} headerRowIndex: ${headerRowIndex}`);
-
-            const newStudents = [];
-            let idCounter = 1;
-
-            // 2. Extract names and activities if columns found
-            if (nameColIndex !== -1) {
-                for (let i = headerRowIndex + 1; i < data.length; i++) {
-                    const row = data[i];
-                    const name = row[nameColIndex];
-                    const activity = activityColIndex !== -1 ? row[activityColIndex] : "";
-                    if (name && typeof name === 'string' && name.trim() !== "") {
-                        const individualActivity = activity && typeof activity === 'string' ? activity.trim() : "";
-                        newStudents.push(createStudent(idCounter++, { name: name.trim(), individualActivity }, activities.length));
-                        if (individualActivity) {
-                            console.log(`[엑셀 파싱] 학생: ${name.trim()} 활동내용: ${individualActivity}`);
-                        }
-                    }
-                }
-            } else {
-                // Fallback: Try to find names in the first few columns if no header found
-                for (let i = 0; i < data.length; i++) {
-                    const row = data[i];
-                    // Check first 3 columns
-                    for (let j = 0; j < Math.min(row.length, 3); j++) {
-                        const val = row[j];
-                        if (typeof val === 'string' && val.length > 1 && val.length < 10) {
-                            if (val !== "성명" && val !== "이름") {
-                                newStudents.push(createStudent(idCounter++, { name: val.trim() }, activities.length));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            const parsed = parseGwasetukExcelRows(data);
+            const importedActivities = parsed.activities;
+            // 결과 엑셀("활동별 성취도"만 있고 활동명 컬럼은 없음) 재업로드 시 등급이
+            // 현재 활동 개수로 잘리지 않도록, 복원된 등급 개수만큼 활동 슬롯을 확보함
+            const importedGradeCount = parsed.students.reduce(
+                (max, student) => Math.max(max, (student.activityGrades || []).length),
+                0,
+            );
+            const activityCount = importedActivities.length || Math.max(importedGradeCount, activities.length);
+            const newStudents = parsed.students.map((student, index) => createStudent(index + 1, student, activityCount));
 
             if (newStudents.length > 0) {
+                if (importedActivities.length > 0) {
+                    setActivities(importedActivities);
+                } else if (activityCount > activities.length) {
+                    setActivities(Array.from({ length: activityCount }, (_, index) => activities[index] || ""));
+                }
                 setStudents(newStudents);
                 setStudentCount(newStudents.length);
                 setIsManualInput(false);
@@ -237,11 +243,11 @@ export default function GwasetukPage() {
         const nextActivities = newActivities.length ? newActivities : [""];
         setActivities(nextActivities);
         setStudents(prevStudents => prevStudents.map(student => {
-            const currentGrades = normalizeActivityGrades(student.activityGrades, activities.length, student.grade);
+            const currentGrades = normalizeActivityGrades(student.activityGrades, activities.length, "A");
             const activityGrades = normalizeActivityGrades(
                 currentGrades.filter((_, gradeIndex) => gradeIndex !== index),
                 nextActivities.length,
-                student.grade
+                "A"
             );
             return { ...student, activityGrades };
         }));
@@ -256,19 +262,21 @@ export default function GwasetukPage() {
         setStudents(prevStudents => prevStudents.map(s => s.id === id ? { ...s, [field]: value } : s));
     };
 
+    // 활동 등급의 읽기/패딩 기본값은 항상 "A"로 고정함.
+    // (이전에는 student.grade를 폴백으로 써서, 활동1을 E로 바꾼 뒤 활동을 추가하면
+    //  새 활동이 조용히 E로 채워지는 등급 전파 버그가 있었음)
     const getActivityGrade = (student, activityIndex) => {
-        return normalizeActivityGrades(student.activityGrades, activities.length, student.grade)[activityIndex] || "A";
+        return normalizeActivityGrades(student.activityGrades, activities.length, "A")[activityIndex] || "A";
     };
 
     const updateStudentActivityGrade = (id, activityIndex, grade) => {
         if (!GRADE_OPTIONS.includes(grade)) return;
         setStudents(prevStudents => prevStudents.map(student => {
             if (student.id !== id) return student;
-            const activityGrades = normalizeActivityGrades(student.activityGrades, activities.length, student.grade);
+            const activityGrades = normalizeActivityGrades(student.activityGrades, activities.length, "A");
             activityGrades[activityIndex] = grade;
             return {
                 ...student,
-                grade: activityIndex === 0 ? grade : student.grade,
                 activityGrades,
             };
         }));
@@ -286,15 +294,19 @@ export default function GwasetukPage() {
 
     // 생성 결과 검증과 후처리는 generationHarness에서 내부 처리됨
 
-    const generatePrompt = (student, selectedActivities, targetChars, individualActivity = "", searchContext = "") => {
+    const generatePrompt = (student, selectedActivities, targetChars, individualActivity = "", model = "", searchContext = "") => {
         const gradeDescriptions = {
-            A: "A(매우 잘함) - 활동의 깊이와 수준이 높으며, 주도적 탐구·심화 질문·융합적 사고·구체적 성과가 분명히 드러나게 서술",
-            B: "B(잘함) - 잘 해냄 기조를 유지하며 과제를 성실히 완수하고 핵심 개념을 이해한 모습, 참여 과정·자료 정리·협력 태도가 드러나게 서술하되 A 수준의 탁월함·돋보임·뛰어남으로 과장하지 않음",
-            C: "C(노력 필요) - 활동 기준점에 아직 충분히 도달하지 못한 부분을 분명히 드러내고, 기본 참여와 기초 이해의 제한, 보완해야 할 학습 요소, 추가적인 노력이 필요한 지점을 교사다운 문장으로 서술하되 비난하거나 낙인찍는 표현은 사용하지 않음"
+            A: useStrictFacts
+                ? "A(매우 잘함) - 입력된 수행에서 드러나는 높은 성취를 구체적으로 평가함"
+                : "A(매우 잘함) - 활동의 깊이와 수준이 높으며, 주도적 탐구·심화 질문·융합적 사고·구체적 성과가 분명히 드러나게 서술",
+            B: "B(잘함) - 과제를 성실히 완수하고 핵심 개념을 이해한 수준으로 평가함. 참여 과정, 자료 정리, 협력 모습을 학생의 수행 문장으로 풀어 쓰고, A 수준의 탁월함·돋보임·뛰어남으로 과장하지 않음",
+            C: "C(보완 필요) - 활동에 성실히 참여한 사실을 먼저 인정하고, 핵심 개념과 표현을 익혀 가는 과정에 있으며 연습이 더해지면 향상이 기대된다는 성장 관점으로 부드럽게 서술. '도달하지 못함', '미흡함', '부족함' 같은 직접적인 결핍 서술은 쓰지 않음",
+            D: "D(많은 보완 필요) - 활동 참여, 기초 이해, 결과 완성도에서 반복적인 교사 안내와 많은 보완이 필요한 지점을 C보다 더 분명하게 서술",
+            E: "E(매우 많은 보완 필요) - 활동 수행의 기본 요건을 충족하는 데 어려움이 크며, 지속적인 개별 지도와 기초 학습 지원이 필요한 지점을 D보다 더 낮은 수행 수준으로 서술하되 비난하거나 낙인찍는 표현은 사용하지 않음"
         };
 
         const targetBytes = normalizeTargetBytes(textLength, manualLength);
-        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes));
+        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes), { strictFacts: useStrictFacts });
 
         const schoolLevelMap = {
             elementary: "초등학생",
@@ -306,7 +318,7 @@ export default function GwasetukPage() {
         const subjectContext = subjectName ? `[시스템 참고 - 출력에 절대 포함 금지] 과목: ${subjectName}` : "";
 
         const useActivityGrades = true;
-        const selectedActivityEntries = selectedActivities.map((entry, index) => {
+        const mappedActivityEntries = selectedActivities.map((entry, index) => {
             if (typeof entry === "string") {
                 return {
                     text: entry.trim(),
@@ -321,40 +333,123 @@ export default function GwasetukPage() {
                 originalIndex: Number.isInteger(entry.originalIndex) ? entry.originalIndex : index,
             };
         }).filter(entry => entry.text);
+        const {
+            activities: selectedActivityEntries,
+            remainingIndividualActivity,
+        } = mergeNumberedIndividualActivities(mappedActivityEntries, individualActivity);
 
         const totalActivities = selectedActivityEntries.length;
         const activitiesText = selectedActivityEntries.map((entry, i) => {
-            const gradeText = useActivityGrades ? ` [${entry.grade}]` : "";
             const originalIndexText = entry.originalIndex !== i ? ` (원래 활동${entry.originalIndex + 1})` : "";
-            return `- 활동${i + 1}${gradeText}${originalIndexText}: ${entry.text}`;
+            return `- 활동${i + 1}${originalIndexText}: ${entry.text}`;
         }).join("\n");
 
+        // 활동별로 반드시 써야 하는 성취 수준 표현과 쓰면 안 되는 표현을 명시함
+        // (경량 모델이 등급 지시를 무시하고 E를 칭찬문으로 쓰는 역전을 막는 1차 방어선.
+        //  2차 방어선은 generationHarness의 활동 구간별 grade_tone_mismatch 검증)
+        const activityToneGuideline = selectedActivityEntries.map((entry, i) => {
+            const usePhrases = getGradeEvidence(entry.grade, useStrictFacts).slice(0, 3).map((term) => `'${term}'`).join(" 또는 ");
+            const avoidPhrases = GRADE_TONE_AVOID[entry.grade].map((term) => `'${term}'`).join(", ");
+            return useStrictFacts
+                ? `- 활동${i + 1}(${entry.grade}): 입력된 수행을 평가할 때 ${usePhrases} 중 하나를 사용하고, ${avoidPhrases} 표현은 쓰지 않음`
+                : `- 활동${i + 1}(${entry.grade}): 이 활동 서술 안에 ${usePhrases} 표현을 반드시 포함하고, ${avoidPhrases} 표현은 이 활동 서술에 쓰지 않음`;
+        }).join("\n")
+            + "\n- 위 필수 표현은 각 활동의 실제 수행 내용과 결합해 서로 다른 문장으로 녹여 쓰고, 같은 문장 틀을 활동마다 그대로 복사하듯 반복하지 않음";
+
         const activityGradeInstruction = useActivityGrades
-            ? `\n[활동별 A/B/C 반영 기준]\n${selectedActivityEntries.map((entry, i) => `- 활동${i + 1}: ${entry.grade} - ${gradeDescriptions[entry.grade]}`).join("\n")}
+            ? `\n[활동별 A/B/C/D/E 반영 기준]\n${selectedActivityEntries.map((entry, i) => `- 활동${i + 1}: ${entry.grade} - ${gradeDescriptions[entry.grade]}`).join("\n")}
+
+[활동별 필수/금지 표현 - 반드시 준수]
+${activityToneGuideline}
+
+[출력 금지]
+- 등급 기호와 라벨은 내부 반영 기준일 뿐이며 [A], (A), A등급, 활동1[A] 같은 표기를 본문에 절대 출력하지 않음
+- 등급 설명과 작성 지시 문구('~기조를 유지', '~가 드러나게 서술')를 본문에 옮겨 쓰지 않고, 학생이 한 행동과 평가 문장으로만 씀
 
 [등급별 표현 사전]
-- A 전용 권장 표현: 주도적으로 탐구함, 심화 질문을 제기함, 근거를 종합해 설명함, 새로운 관점으로 연결함, 구체적 성과를 보임, 높은 수준의 이해를 드러냄
-- B 전용 권장 표현: 과제를 안정적으로 수행함, 핵심 내용을 이해함, 맡은 역할을 충실히 수행함, 자료를 정리해 참여함, 활동 절차를 잘 따라가며 결과를 완성함, 잘 해냄 기조를 유지함
-- C 전용 권장 표현: 기준점에 도달하지 못한 부분이 있어 추가 노력이 필요함, 기초 개념 이해를 더 보완할 필요가 있음, 활동 수행 과정에서 교사의 안내가 더 필요함, 결과 완성도와 표현의 구체성을 높이기 위한 연습이 요구됨, 기본 과정을 익히기 위한 지속적인 노력이 필요함
+- A 전용 권장 표현: ${useStrictFacts ? "역량이 돋보임, 수행이 뛰어남, 높은 수준의 이해를 드러냄" : "주도적으로 탐구함, 심화 질문을 제기함, 근거를 종합해 설명함, 새로운 관점으로 연결함, 구체적 성과를 보임, 높은 수준의 이해를 드러냄"}
+- B 전용 권장 표현: 과제를 안정적으로 수행함, 핵심 내용을 이해함, 맡은 역할을 충실히 수행함, 자료를 정리해 참여함, 활동 절차를 잘 따라가며 결과를 완성함, 맡은 과제를 잘 해냄
+- C 전용 권장 표현: 활동에 성실히 참여하며 핵심 개념을 익혀 가는 과정에 있음, 표현의 구체성을 높일 여지가 있어 단계적인 연습이 더해지면 향상이 기대됨, 결과의 완성도를 높이기 위한 연습이 요구됨
+- D 전용 권장 표현: 반복적인 안내가 필요함, 활동 절차 이해와 적용에 어려움이 있어 많은 보완이 요구됨, 자료 정리와 결과 완성 과정에서 지속적인 교사 지원이 필요함, 기초 개념을 다시 확인할 필요가 있음
+- E 전용 권장 표현: 활동 수행의 기본 요건을 충족하는 데 어려움이 큼, 지속적인 개별 지도와 기초 학습 지원이 필요한 지점이 뚜렷함, 참여 과정과 결과 완성 모두에서 매우 많은 보완이 요구됨, 기본 활동 절차부터 다시 익힐 필요가 있음
 
 [등급 간 대비 규칙]
 - A 활동은 주도성, 심화성, 구체적 성과가 뚜렷하게 느껴지게 씀
 - B 활동에는 탁월함·돋보임·뛰어남·심화·주도적 같은 A급 표현을 쓰지 않음
-- C 활동에는 기준점에 아직 충분히 도달하지 못한 부분, 기초 이해의 제한, 추가적인 노력이 필요한 지점을 분명히 쓰되 못함·소극적·미흡함 같은 비판적 낙인 표현은 쓰지 않음
+- C 활동에는 성실한 참여와 시도를 먼저 인정하고, 표현·완성도를 높일 여지와 연습 필요를 부드럽게 덧붙이되 도달하지 못함·못함·소극적·미흡함·부족함 같은 직접적인 결핍 서술은 쓰지 않음
+- D 활동은 C보다 더 뚜렷하게 반복적인 안내와 보완 필요성을 드러냄
+- E 활동은 D보다 더 낮은 수행 수준으로, 활동 수행의 기본 요건 충족 어려움과 지속적인 개별 지도와 기초 학습 지원이 필요한 지점을 드러냄
 - 같은 학생 안에서도 활동별 등급이 다르면 문장 강도와 성취 표현을 반드시 다르게 씀
-- A는 최고 수준의 성취, B는 노력하며 수행한 모습, C는 추가적인 노력이 필요한 모습으로 서술 기조를 구분함
+${useStrictFacts ? "- 등급은 평가의 강도에만 반영하며, 등급만으로 새로운 행동이나 결과를 추정하지 않음\n" : ""}- A는 최고 수준의 성취, B는 안정적 수행, C는 성실한 참여와 성장 여지, D는 많은 보완, E는 매우 많은 보완으로 서술 기조를 구분함
 - C 활동은 B 수준의 안정적 수행으로 올려 쓰지 않음
+- D와 E 활동을 C 수준으로 완화하지 않음
+- C는 성장 여지를 부드럽게 담고, D와 E는 단계적으로 더 뚜렷한 수행 제한을 담되, 비난하거나 낙인찍는 표현은 사용하지 않음
 
-(각 활동은 해당 줄의 A/B/C 기준에 맞춰 깊이와 구체성을 조절하고, 다른 활동의 등급 기준을 섞어 적용하지 마세요. B 활동은 A 수준의 최상위 표현으로 과장하지 말고, C 활동은 B 수준의 안정적 수행으로 올려 쓰지 마세요. C 활동은 기준점에 아직 충분히 도달하지 못해 추가적인 노력이 필요한 지점을 드러내되 비난하거나 낙인찍는 표현은 사용하지 마세요. 선택한 A/B/C 등급 문구를 그대로 반복하지 말고 수행 깊이, 자율성, 구체성의 차이로 표현하세요.)`
+(각 활동은 해당 줄의 A/B/C/D/E 기준에 맞춰 깊이와 구체성을 조절하고, 다른 활동의 등급 기준을 섞어 적용하지 마세요. B 활동은 A 수준의 최상위 표현으로 과장하지 말고, C 활동은 B 수준의 안정적 수행으로 올려 쓰지 마세요. D와 E는 C 수준으로 완화하지 마세요. C 활동은 참여를 인정하며 성장 여지를 부드럽게 담고, D와 E 활동은 단계적으로 수행 제한과 보완 필요성을 더 강하게 드러내되 비난하거나 낙인찍는 표현은 사용하지 마세요. 등급 기준 설명 문장을 통째로 옮겨 적지 말고 수행 깊이, 자율성, 구체성의 차이로 표현하되, [활동별 필수/금지 표현]에 지정된 필수 구절만은 해당 활동 서술 안에 자연스럽게 포함하세요. 등급 기호와 라벨은 내부 반영 기준일 뿐 본문에 절대 출력하지 마세요.)`
             : "";
-        const promptBasis = useActivityGrades ? "활동 내용과 활동별 A/B/C 기준" : "활동 내용";
+        const promptBasis = useActivityGrades ? "활동 내용과 활동별 A/B/C/D/E 기준" : "활동 내용";
 
-        const individualActivityText = individualActivity.trim()
-            ? `\n\n[이 학생의 개별 활동 내용]\n${individualActivity}\n(위 개별 활동 내용은 공통 활동을 정확히 보강하기 위한 자료입니다. 활동 내용 목록의 순서를 유지하고, 개별 활동 내용을 첫 문장이나 첫 활동처럼 우선 배치하지 않음. 공통 활동 흐름 안에서 필요한 곳에 자연스럽게 통합해 주세요.)`
+        // 활동별 글자수 할당량 계산 (경량 모델용)
+        const charsPerActivity = totalActivities > 0 ? Math.floor(targetChars / totalActivities) : targetChars;
+        const activityAllocation = selectedActivityEntries.map((entry, i) =>
+            `활동${i + 1}("${entry.text.substring(0, 15)}${entry.text.length > 15 ? '...' : ''}"): 약 ${charsPerActivity}자`
+        ).join(", ");
+
+        const individualActivityText = remainingIndividualActivity.trim()
+            ? `\n\n[이 학생의 개별 활동 내용]\n${remainingIndividualActivity}\n(위 개별 활동 내용은 반드시 최종 본문에 반영해야 하는 학생별 수행 내용입니다. 활동 내용 목록의 순서를 유지하고, 개별 활동 내용을 첫 문장이나 첫 활동처럼 우선 배치하지 않음. 개별 활동의 핵심어와 구체적 수행 내용을 누락하지 않음. 공통 활동 흐름 안에서 필요한 곳에 자연스럽게 통합해 주세요.)`
             : "";
         const searchContextText = searchContext.trim()
             ? `\n\n[학생 개별 활동 내용 기반 웹 검색 보강 자료]\n${searchContext}\n(위 검색 보강 자료는 개별 활동을 정확히 이해하기 위한 배경 자료입니다. 학생이 실제로 입력한 활동과 공통 활동 내용을 우선하고, 검색 자료는 관련 개념·작품·연구·쟁점 이해를 보강하는 데에만 사용하세요.)`
             : "";
+
+        const isLightweight_ = isLightweightModel(model || selectedModel);
+        const isUpstage_ = isUpstageModel(model || selectedModel);
+        const solarActivityPlan = isUpstage_
+            ? `\n<Solar 다중 활동 작성 순서>
+1. ${useStrictFacts ? `활동1부터 활동${totalActivities}까지 입력 순서를 지키며 행동, 역량·태도, 의미·성장을 자연스럽게 연결함.` : `활동1부터 활동${totalActivities}까지 각각 최소 한 문장씩 입력 순서대로 먼저 작성함.`}
+2. ${useStrictFacts ? "성취 수준을 해당 활동의 구체적 수행이나 역량에 연결하고, 평가 문구만 따로 쓰지 않음." : "각 활동 문장 안에 해당 활동의 핵심 수행과 지정된 성취 수준을 함께 표현함."}
+3. 활동별 분량을 ${activityAllocation} 기준으로 균등하게 배분하고 어느 활동도 생략하지 않음.
+4. ${useStrictFacts ? "활동마다 한 일, 드러난 태도, 의미나 성장 가능성까지만 씀. 세 층을 다뤘으면 목표보다 짧아도 됨." : "모든 활동을 반영한 뒤에만 남은 분량으로 관찰 관점을 추가함."}
+5. A/B/C/D/E 문자와 '성취 수준' 같은 내부 라벨은 절대 출력하지 않음.\n`
+            : "";
+
+        if (isLightweight_) {
+            // 경량 모델용: 간결하고 명확한 프롬프트
+            return `과세특 본문을 작성하세요.
+
+대상: ${targetLevel}
+${subjectContext}
+
+[활동 내용 - 총 ${totalActivities}개, 모두 반영 필수]
+${activitiesText}${individualActivityText}${searchContextText}
+${activityGradeInstruction}
+${solarActivityPlan}
+
+[활동별 할당량] ${activityAllocation}
+
+[절대금지]
+❌ 과목명 출력 금지 ("국어시간에", "수학 활동에서", "과학 수업" 등 전부 금지)
+❌ 과거형 금지 (~했음, ~였음, ~되었음, ~하였음, ~보였음 전부 금지)
+❌ 주어 금지 ("학생은", "이 학생은" 금지)
+❌ 요약/마무리 문장 금지
+❌ '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로' 사용 금지
+❌ 등급 기호/라벨 출력 금지 ([A], (A), A등급, 활동1[A] 등 전부 금지)
+
+[필수]
+✅ 현재형 종결어미만 사용: ~함, ~임, ~음, ~보임, ~드러남
+✅ 위 ${totalActivities}개 활동을 모두 다양한 표현으로 서술
+✅ 첫 문장은 반드시 위 [활동 내용]의 활동1 공통 활동으로 시작하고, 개별 활동 내용이나 검색 보강 자료를 첫 활동처럼 앞세우지 않음
+✅ 활동별 A/B/C/D/E 기준이 있으면 활동마다 수행 깊이와 표현 강도를 다르게 반영하되 등급 표기는 출력하지 않음
+✅ 문학작품은 반드시 작품명(작가명) 형식으로만 표기: 소나기(황순원), 운수좋은 날(현진건)
+✅ 줄바꿈 없이 하나의 문단
+✅ 오직 본문만 출력
+
+${lengthInstruction}
+
+[좋은 예시]
+"토론 활동에서 찬반 입장을 논리적으로 정리하고 근거 자료를 조사하여 발표함. 발표 과정에서 상대 측 논거를 파악하고 재반박하는 능력을 보임."
+`;
+        }
 
         return `당신은 학교생활기록부 과세특(과목별 세부능력 및 특기사항)을 작성하는 교사입니다.
 아래 ${totalActivities}개의 ${promptBasis}을 바탕으로 과세특 본문을 작성하세요.
@@ -367,6 +462,7 @@ ${subjectContext}
 <활동 내용 - 총 ${totalActivities}개, 반드시 모두 반영>
 ${activitiesText}${individualActivityText}${searchContextText}
 ${activityGradeInstruction}
+${solarActivityPlan}
 
 <작성 규칙>
 1. '학생은', '이 학생은' 등 주어를 사용하지 않고, 활동 내용부터 바로 서술
@@ -374,12 +470,13 @@ ${activityGradeInstruction}
 3. [절대금지] 과거형 표현 금지 (~했음, ~였음, ~되었음, ~하였음, ~보였음). 반드시 현재형 명사 종결어미(~함, ~임, ~음, ~보임, ~드러남)만 사용
 4. ${targetLevel} 수준에 맞는 어휘 사용
 5. 줄바꿈 없이 하나의 문단으로 작성
-6. 입력된 ${totalActivities}개 활동 내용을 모두 빠짐없이 서술하고, 활동 내용 목록의 순서를 유지하며, 입력에 없는 사실은 추가하지 않음
+6. 입력된 ${totalActivities}개 활동 내용을 모두 빠짐없이 서술하고, 활동 내용 목록의 순서를 유지하며, ${useStrictFacts ? "입력에 없는 사실은 추가하지 않음" : "입력에 없는 작품명·수상·수치·실험 결과 같은 구체 사실은 추가하지 않음"}
 7. 첫 문장은 반드시 위 <활동 내용>의 활동1 공통 활동으로 시작하고, [이 학생의 개별 활동 내용]이나 검색 보강 자료를 첫 활동처럼 앞세우지 않음
-8. 마지막 문장도 반드시 구체적인 활동 내용이나 학습 과정 서술로 끝냄
-9. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, 활동의 세부 과정이나 탐구 내용을 추가 서술
+8. ${useStrictFacts ? "마지막 문장도 입력 활동에 연결된 역량이나 성장 가능성을 구체적으로 서술함" : "마지막 문장도 반드시 구체적인 활동 내용이나 학습 과정 서술로 끝냄"}
+9. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, ${useStrictFacts ? "입력 활동에서 드러난 역량이나 교과에서 갖는 의미를 서술" : "활동의 세부 과정이나 탐구 내용을 추가 서술"}
 10. 문학작품을 언급할 때는 반드시 작품명(작가명) 형식으로만 표기함. 예: 소나기(황순원), 운수좋은 날(현진건). '황순원의 소나기', '현진건의 운수좋은 날'처럼 쓰지 않음
-11. 활동별 A/B/C 기준이 있으면 A는 최고 수준의 심화·주도성, B는 노력하며 수행한 성실한 참여·핵심 이해, C는 기준점에 아직 충분히 도달하지 못해 추가적인 노력이 필요한 지점 중심으로 표현 강도를 구분함
+11. 활동별 A/B/C/D/E 기준이 있으면 A는 최고 수준의 심화·주도성, B는 안정적 수행·핵심 이해, C는 성실한 참여와 성장 여지, D는 반복적인 안내와 많은 보완, E는 활동 수행의 기본 요건 충족 어려움과 지속적인 지원 필요 중심으로 표현 강도를 구분함
+12. 등급 기호와 라벨은 내부 반영 기준일 뿐이며 [A], (A), A등급, 활동1[A] 같은 표기를 본문에 절대 출력하지 않음
 
 ${lengthInstruction}
 
@@ -403,11 +500,9 @@ ${lengthInstruction}
     };
 
     const generateForStudent = async (student) => {
-        if (!appliedOpenAIKey) {
-            alert("OpenAI API key를 먼저 적용해주세요.");
-            return;
-        }
-
+        const forbiddenTerms = [subjectName, student.name];
+        const privateTerms = [student.name];
+        const generationInstructions = redactForbiddenTerms(additionalInstructions, privateTerms);
         const validActivityEntries = activities
             .map((activity, originalIndex) => ({
                 text: activity.trim(),
@@ -423,9 +518,15 @@ ${lengthInstruction}
 
         const targetBytes = normalizeTargetBytes(textLength, manualLength);
         const targetChars = normalizeTargetChars(textLength, manualLength);
+        const generationTargetChars = isUpstageSelected
+            ? Math.min(650, Math.max(targetChars, Math.ceil(targetBytes / 2.7)))
+            : targetChars;
         const minTargetBytes = getMinimumTargetBytes(targetBytes);
+        // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 초안과 보정 문장을 각각 입력 사실과 대조함
+        const strictFactMode = useStrictFacts && isFactCheckedUpstageModel(selectedModel);
+        const maxRepairAttempts = strictFactMode ? 2 : isUpstageSelected ? (targetBytes >= 1500 ? 6 : 4) : 2;
 
-        // 개인별 활동 내용이 있어도 공통 활동 순서는 항상 Fisher-Yates 셔플로 랜덤화
+        // 공통 활동을 섞은 뒤에는 선택한 순서를 생성과 검증에 동일하게 적용한다.
         let selectedActivityEntries = shuffleArray(validActivityEntries);
         const forceRandomFourActivities = shouldSelectRandomFourActivities(additionalInstructions);
         if (forceRandomFourActivities) {
@@ -435,9 +536,32 @@ ${lengthInstruction}
         // Activity Selection Logic based on Target Chars
         selectedActivityEntries = limitActivitiesByTargetChars(selectedActivityEntries, targetChars);
         // 350자 초과: 모든 활동 사용
+        const solarRequiredContentGroups = isUpstageSelected || isLocalFallbackEligible
+            ? [
+                ...selectedActivityEntries.map((entry, index) => ({
+                    label: `활동${index + 1}`,
+                    terms: getActivityEvidenceTerms(entry.text),
+                    inOrder: strictFactMode,
+                })),
+                ...[...new Set(selectedActivityEntries.map((entry) => entry.grade))].map((grade) => ({
+                    label: `${grade} 성취 표현`,
+                    terms: getGradeEvidence(grade, useStrictFacts),
+                })),
+            ]
+            : [];
+        // 활동 구간별 톤 검증 규칙: 모든 provider 경로에 적용됨.
+        // 앵커로 본문을 활동 구간으로 나누고, 구간 안에 해당 등급 표현이 있는지·
+        // 다른 등급의 표현이 섞이지 않았는지를 generationHarness가 검사함
+        const activityToneRules = selectedActivityEntries.map((entry, index) => ({
+            label: `활동${index + 1}`,
+            grade: entry.grade,
+            anchors: getActivityEvidenceTerms(entry.text),
+            evidence: getGradeEvidence(entry.grade, useStrictFacts),
+        }));
 
         try {
             updateStudent(student.id, "status", "loading");
+            updateStudent(student.id, "fallbackNotice", "");
             updateStudent(student.id, "progress", "생성 준비 중...");
             let searchContext = "";
             if (useWebSearchContext && student.individualActivity?.trim()) {
@@ -445,8 +569,8 @@ ${lengthInstruction}
                     updateStudent(student.id, "progress", "웹 검색 보강 중...");
                     const searchResult = await fetchSearchContext({
                         subjectName,
-                        commonActivities: selectedActivityEntries.map(entry => entry.text),
-                        individualActivity: student.individualActivity,
+                        commonActivities: selectedActivityEntries.map((entry) => redactForbiddenTerms(entry.text, privateTerms)),
+                        individualActivity: redactForbiddenTerms(student.individualActivity, privateTerms),
                     });
                     searchContext = searchResult.context || "";
                     if (searchResult.query) {
@@ -457,29 +581,93 @@ ${lengthInstruction}
                 }
             }
 
+            const promptModel = isNvidiaSelected || isUpstageSelected ? selectedModel : appliedOpenAIKey ? `openai:${selectedOpenAIModel}` : selectedModel;
             const prompt = generatePrompt(
                 student,
                 selectedActivityEntries,
-                targetChars,
+                generationTargetChars,
                 student.individualActivity || "",
+                promptModel,
                 searchContext
             );
-            const generationResult = await generateWithSilentValidation({
-                prompt,
+            const validationOptions = {
                 maxTargetBytes: targetBytes,
                 minTargetBytes,
-                targetChars,
+                targetChars: generationTargetChars,
                 mode: "record",
-                forbiddenTerms: [subjectName, student.name],
-                maxRepairAttempts: 1,
-                generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
-                    attempt,
-                    previousValidation,
-                    provider: "openai",
-                    setProgress: (message) => updateStudent(student.id, "progress", message),
-                    run: () => fetchOpenAICompletion({ prompt: nextPrompt, additionalInstructions, apiKey: appliedOpenAIKey, targetChars }),
-                }),
+                forbiddenTerms,
+                privateTerms,
+                lengthRepairFacts: [
+                    ...selectedActivityEntries.map(({ text, grade }, index) => `활동${index + 1} ${text} (성취도 ${grade})`),
+                    student.individualActivity,
+                ].filter(Boolean).join("\n"),
+                requiredContentGroups: solarRequiredContentGroups,
+                activityToneRules,
+                strictFacts: useStrictFacts,
+                checkRepetition: fetchRepetitionCheck,
+            };
+            const runLocalGeneration = (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                attempt,
+                previousValidation,
+                provider: "local",
+                setProgress: (message) => updateStudent(student.id, "progress", message),
+                run: () => fetchStream({ prompt: nextPrompt, additionalInstructions: generationInstructions, model: selectedModel, targetChars: generationTargetChars, strictFacts: useStrictFacts }),
             });
+            const generationResult = isLocalFallbackEligible
+                ? await generateWithLocalSolarFallback({
+                    prompt,
+                    validationOptions,
+                    localGenerateOnce: runLocalGeneration,
+                    solarGenerateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                        attempt,
+                        previousValidation,
+                        provider: "upstage",
+                        setProgress: (message) => updateStudent(student.id, "progress", message),
+                        run: () => fetchUpstageCompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, targetChars: generationTargetChars, model: selectedModel, strictFacts: useStrictFacts }),
+                    }),
+                })
+                : await generateWithSilentValidation({
+                    prompt,
+                    acceptLengthOnlyResult: !isUpstageSelected,
+                    preserveTextOnLengthRepair: isUpstageSelected,
+                    preferBestCandidateOnFailure: isUpstageSelected,
+                    stripExpandedGradeLabels: isUpstageSelected,
+                    requiredContentGroups: solarRequiredContentGroups,
+                    ...validationOptions,
+                    maxRepairAttempts,
+                    generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                    attempt,
+                    maxRepairAttempts,
+                    previousValidation,
+                    provider: getGenerationProvider({ isNvidiaSelected, isUpstageSelected, hasOpenAIKey: Boolean(appliedOpenAIKey) }),
+                    setProgress: (message) => updateStudent(student.id, "progress", message),
+                    run: () => isNvidiaSelected
+                        ? fetchNvidiaCompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, targetChars: generationTargetChars, model: selectedModel })
+                        : isUpstageSelected
+                            ? fetchUpstageCompletion({
+                                prompt: nextPrompt,
+                                additionalInstructions: generationInstructions,
+                                targetChars: generationTargetChars,
+                                model: selectedModel,
+                                sourceFacts: strictFactMode
+                                    ? [...selectedActivityEntries.map((entry) => entry.text), student.individualActivity]
+                                        .map((fact) => redactForbiddenTerms(fact, privateTerms)).filter(Boolean)
+                                    : undefined,
+                                keepTerms: strictFactMode
+                                    ? [...new Set(selectedActivityEntries.flatMap((entry) => getGradeEvidence(entry.grade, useStrictFacts)))]
+                                    : undefined,
+                                strictFacts: useStrictFacts,
+                            })
+                        : appliedOpenAIKey
+                            ? fetchOpenAICompletion({ prompt: nextPrompt, additionalInstructions: generationInstructions, apiKey: appliedOpenAIKey, targetChars: generationTargetChars, model: selectedOpenAIModel })
+                            : fetchStream({ prompt: nextPrompt, additionalInstructions: generationInstructions, model: selectedModel, targetChars: generationTargetChars, strictFacts: useStrictFacts }),
+                    }),
+                });
+
+            const completedModel = generationResult.provider === "upstage"
+                ? "upstage:solar-pro4"
+                : selectedModel;
+            console.info(`[생성 완료] 모델=${completedModel} 시도=${generationResult.attempts} 최종=${getUtf8ByteLength(generationResult.text)}byte 검증=${generationResult.validation.ok ? "통과" : "경고"}`);
 
             if (generationResult.repaired) {
                 console.log(`[내부 검증] 학생 ${student.id}: ${generationResult.attempts}회 시도 후 규칙 보정`);
@@ -489,6 +677,7 @@ ${lengthInstruction}
             }
 
             const result = generationResult.text;
+            updateStudent(student.id, "fallbackNotice", getSolarFallbackNotice(generationResult));
             updateStudent(student.id, "result", result);
             updateStudent(student.id, "status", "success");
             updateStudent(student.id, "progress", "");
@@ -795,6 +984,8 @@ ${lengthInstruction}
                                 </span>
                             </label>
 
+                            <StrictFactsToggle checked={useStrictFacts} onChange={setUseStrictFacts} />
+
                             <div className="flex gap-2">
                                 <button
                                     onClick={generateAll}
@@ -824,6 +1015,19 @@ ${lengthInstruction}
                         </div>
 
                         <div className="flex flex-col gap-3">
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                                <label className="form-label">AI 모델</label>
+                                <select
+                                    value={selectedModel}
+                                    onChange={(e) => setSelectedModel(e.target.value)}
+                                    className="form-select"
+                                >
+                                    {AVAILABLE_MODELS.map((m) => (
+                                        <option key={m.id} value={m.id}>{getModelOptionLabel(m)}</option>
+                                    ))}
+                                </select>
+                            </div>
+
                             <OpenAIKeyControl
                                 openAIKeyInput={openAIKeyInput}
                                 setOpenAIKeyInput={setOpenAIKeyInput}
@@ -831,6 +1035,9 @@ ${lengthInstruction}
                                 clearOpenAIKey={clearOpenAIKey}
                                 isOpenAIKeyApplied={isOpenAIKeyApplied}
                                 maskedOpenAIKey={maskedOpenAIKey}
+                                selectedOpenAIModel={selectedOpenAIModel}
+                                setSelectedOpenAIModel={setSelectedOpenAIModel}
+                                usesUpstageModel={isUpstageSelected}
                             />
                         </div>
                     </div>
@@ -962,6 +1169,9 @@ ${lengthInstruction}
                                     <div className="relative w-full">
                                         <textarea
                                             value={student.result}
+                                            ref={(element) => {
+                                                resultTextareaRefs.current[student.id] = element;
+                                            }}
                                             onChange={(e) => {
                                                 updateStudent(student.id, "result", e.target.value);
                                                 adjustTextareaHeight(e.target);
@@ -1018,6 +1228,12 @@ ${lengthInstruction}
                                                 )}
                                             </button>
                                         </div>
+                                    )}
+
+                                    {student.result && student.fallbackNotice && (
+                                        <p className="fallback-notice" role="status">
+                                            {student.fallbackNotice}
+                                        </p>
                                     )}
                                 </div>
                             </div>

@@ -5,12 +5,17 @@ import { Trash2, Download, Wand2, Users, UserX, Copy, Check } from "lucide-react
 import * as XLSX from "xlsx";
 import { writeExcel } from "../../utils/excel";
 import { getCharacterGuideline, getMinimumTargetBytes, getUtf8ByteLength, normalizeTargetBytes, normalizeTargetChars } from "../../utils/textProcessor";
+import { fetchStream, AVAILABLE_MODELS, DEFAULT_MODEL, getModelOptionLabel, isNvidiaModel, isUpstageModel } from "../../utils/streamFetch";
+import { fetchNvidiaCompletion } from "../../utils/nvidiaFetch";
 import { fetchOpenAICompletion } from "../../utils/openAIFetch";
+import { fetchUpstageCompletion } from "../../utils/upstageFetch";
 import { useOpenAIKey } from "../../utils/openAIKey";
 import OpenAIKeyControl from "../../components/OpenAIKeyControl";
 import { generateWithSilentValidation } from "../../utils/generationHarness";
-import { runGenerationWithProgress } from "../../utils/generationProgress";
+import { generateWithLocalSolarFallback, getSolarFallbackNotice } from "../../utils/localSolarFallback";
+import { getGenerationProvider, runGenerationWithProgress } from "../../utils/generationProgress";
 import { buildLetterRuleTermInstruction, buildLetterVariationInstruction, buildShuffledKeywordContext, getLetterBannedTerms, getLetterRequiredTerms } from "../../utils/letterKeywords";
+import { fetchSearchContext } from "../../utils/searchContextFetch";
 
 export default function LetterPage() {
     // State
@@ -22,6 +27,8 @@ export default function LetterPage() {
     const [textLength, setTextLength] = useState("1500");
     const [manualLength, setManualLength] = useState("");
     const [isGenerating, setIsGenerating] = useState(false);
+    const [selectedModel, setSelectedModel] = useState(DEFAULT_MODEL);
+    const [useWebSearchContext, setUseWebSearchContext] = useState(false);
     const [copiedId, setCopiedId] = useState(null);
     const fileInputRef = useRef(null);
     const {
@@ -32,8 +39,13 @@ export default function LetterPage() {
         clearOpenAIKey,
         isOpenAIKeyApplied,
         maskedOpenAIKey,
+        selectedOpenAIModel,
+        setSelectedOpenAIModel,
     } = useOpenAIKey();
-    const generationStatusText = appliedOpenAIKey ? "OpenAI API key를 사용하여 생성 중..." : "OpenAI API key 적용 필요";
+    const isNvidiaSelected = isNvidiaModel(selectedModel);
+    const isUpstageSelected = isUpstageModel(selectedModel);
+    const isLocalFallbackEligible = !isNvidiaSelected && !isUpstageSelected && !appliedOpenAIKey;
+    const generationStatusText = "AI로 생성 중...";
 
     // Letter Specific State
     const [season, setSeason] = useState("summer"); // summer, winter
@@ -163,7 +175,7 @@ export default function LetterPage() {
 
     // 생성 결과 검증과 후처리는 generationHarness에서 내부 처리됨
 
-    const generatePrompt = (targetChars) => {
+    const generatePrompt = (targetChars, searchContext = "") => {
         let minChar, maxChar;
         if (targetChars === 200) {
             minChar = 150; maxChar = 200;
@@ -176,20 +188,25 @@ export default function LetterPage() {
 
         // 글자수 지침은 공통 유틸에서 생성
         const targetBytes = normalizeTargetBytes(textLength, manualLength);
-        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes));
+        const lengthInstruction = getCharacterGuideline(targetChars, targetBytes, getMinimumTargetBytes(targetBytes), { mode: "letter" });
 
         const keywordContext = buildShuffledKeywordContext(keywords);
         const ruleTermInstruction = buildLetterRuleTermInstruction({ season, keywords });
         const variationInstruction = buildLetterVariationInstruction();
 
+        let promptContent = "";
+
         const periodGoal = season === "summer"
             ? "한 학기 동안 학교생활을 성실하게 수행했다는 일반적인 평가와 여름방학 동안 가정에서 살필 조언"
             : "한 해 동안 학교생활을 성실하게 수행했다는 일반적인 평가와 겨울방학 및 새 학기 준비를 위해 가정에서 살필 조언";
+        const searchContextText = searchContext.trim()
+            ? `\n\n[가정통신문 키워드 기반 웹 검색 보강 자료]\n${searchContext}\n(위 검색 보강 자료는 방학 생활 지도, 학습 습관, 건강한 생활 리듬, 관계 형성 조언의 일반적 배경을 이해하기 위한 자료입니다. 학생이 실제로 보인 구체적 활동이나 관찰 사실처럼 꾸며 쓰지 말고, 가정에서 살필 조언의 표현을 자연스럽게 보강하는 데에만 사용할 것.)`
+            : "";
 
         return `당신은 담임 교사입니다. 학기말 통지표에 들어갈 '가정통신문(종합의견)' 본문을 작성하세요.
 
 <입력 정보>
-${keywordContext}
+${keywordContext}${searchContextText}
 
 <작성 규칙>
 1. 작성 내용: ${periodGoal}을 객관적이고 따뜻하게 기술할 것
@@ -203,12 +220,15 @@ ${keywordContext}
 9. 아래 학기 구분 필수 용어는 표현을 바꾸지 말고 본문 안에 정확히 포함할 것
 10. 아래 금지 용어는 본문에 절대 포함하지 않을 것
 11. 키워드는 목록처럼 나열하지 말고 문장 속에서 자연스럽게 풀어 쓸 것
-12. 학교생활을 성실하게 잘 수행했다는 일반적인 뉘앙스로 시작하되 매번 표현을 다르게 할 것
+12. 첫 문장에서만 학교생활에 성실히 참여했다는 일반적 평가를 쓰고, 두 번째 문장부터는 방학에 실천할 조언을 쓸 것
 13. 학업 계획, 건강한 생활 리듬, 친구와의 배려 있는 관계, 가족과의 대화나 지지 중 최소 세 가지 이상을 반드시 반영하되 하나의 흐름으로 연결하고 각각 따로 설명하지 말 것
 14. 입력되지 않은 구체적인 활동, 실험, 탐구 주제, 수행 장면은 지어내지 말 것
 15. 문장 사이에는 "그 과정에서", "이어", "나아가", "이러한 흐름이" 같은 연결 흐름을 자연스럽게 사용할 것
 16. 추가 정보를 요청하지 말고 입력된 키워드만으로 완성할 것
 17. 방학 동안 가정에서 지도할 내용은 권유형 경어체("~바랍니다.", "~주시기 바랍니다.")로 마무리할 것
+18. "~해보세요.", "~보세요.", "~하세요.", "~하십시오." 같은 직접 지시형/대화체 표현은 사용하지 말고 "~바랍니다.", "~주시기 바랍니다.", "~부탁드립니다."로 정중하게 쓸 것
+19. 각 조언에 서로 다른 실천 방법이나 가정에서 살필 점을 담고, 이미 서술한 조언을 되풀이하지 말 것
+${targetBytes >= 1000 ? `20. 본문은 ${targetBytes >= 1500 ? "9~10문장" : "5~6문장"}으로 작성할 것. 학습 계획·생활 리듬·친구 관계·가족 대화에 입력 키워드와 연결된 실천 방법을 넣고, 특히 강조한 키워드는 언제 어떻게 실천할지 구체적으로 안내할 것` : ""}
 
 ${ruleTermInstruction}
 
@@ -221,28 +241,41 @@ ${lengthInstruction}
 - 글자수 표기, 분석, 검증 포인트, 부가 설명 등 메타 정보는 출력하지 않음
 - "학업, 건강, 친구관계, 가족관계"처럼 키워드를 쉼표로 나열하지 않음
 
-<좋은 예시>
-"한 학기 동안 학교생활에 성실하게 참여하며 맡은 일을 차분히 해내는 모습이 돋보였습니다. 여름방학 동안에는 배움의 흐름을 이어 갈 수 있도록 무리하지 않는 학습 계획을 세우고, 건강한 생활 리듬을 지키며 가족과의 대화 속에서 마음을 안정적으로 돌보는 시간을 가져 보시기 바랍니다. 친구들과도 서로를 배려하는 관계를 이어 갈 수 있도록 가정에서 함께 살펴봐 주시기 바랍니다."
+${isUpstageSelected ? "" : `<좋은 예시>
+"한 학기 동안 학교생활에 성실하게 참여하며 맡은 일을 차분히 해내는 모습이 돋보였습니다. 여름방학 동안에는 배움의 흐름을 이어 갈 수 있도록 무리하지 않는 학습 계획을 세우고, 건강한 생활 리듬을 지키며 가족과의 대화 속에서 마음을 안정적으로 돌보는 시간을 마련해 주시기 바랍니다. 친구들과도 서로를 배려하는 관계를 이어 갈 수 있도록 가정에서 함께 살펴봐 주시기 바랍니다."`}
     `;
     };
 
     const generateForStudent = async (student) => {
-        if (!appliedOpenAIKey) {
-            alert("OpenAI API key를 먼저 적용해주세요.");
-            return;
-        }
-
         const targetBytes = normalizeTargetBytes(textLength, manualLength);
         const targetChars = normalizeTargetChars(textLength, manualLength);
         const minTargetBytes = getMinimumTargetBytes(targetBytes);
 
-        const prompt = generatePrompt(targetChars);
-
         try {
             updateStudent(student.id, "status", "loading");
+            updateStudent(student.id, "fallbackNotice", "");
             updateStudent(student.id, "progress", "생성 준비 중...");
-            const generationResult = await generateWithSilentValidation({
-                prompt,
+            let searchContext = "";
+            if (useWebSearchContext && keywords.trim()) {
+                try {
+                    updateStudent(student.id, "progress", "웹 검색 보강 중...");
+                    const periodText = season === "summer" ? "여름방학 생활 지도" : "겨울방학 새 학기 생활 지도";
+                    const searchResult = await fetchSearchContext({
+                        subjectName: "가정통신문",
+                        commonActivities: [periodText],
+                        individualActivity: keywords,
+                    });
+                    searchContext = searchResult.context || "";
+                    if (searchResult.query) {
+                        console.log(`[웹 검색 보강] 학생 ${student.id}: ${searchResult.query}`);
+                    }
+                } catch (searchError) {
+                    console.warn(`[웹 검색 보강 실패] 학생 ${student.id}: ${searchError.message}`);
+                }
+            }
+
+            const prompt = generatePrompt(targetChars, searchContext);
+            const validationOptions = {
                 maxTargetBytes: targetBytes,
                 minTargetBytes,
                 targetChars,
@@ -251,15 +284,48 @@ ${lengthInstruction}
                 requiredTerms: getLetterRequiredTerms({ season, keywords }),
                 bannedTerms: getLetterBannedTerms(season),
                 requiredAdviceDomains: true,
-                maxRepairAttempts: 2,
-                generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+            };
+            const runLocalGeneration = (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                attempt,
+                previousValidation,
+                provider: "local",
+                setProgress: (message) => updateStudent(student.id, "progress", message),
+                run: () => fetchStream({ prompt: nextPrompt, model: selectedModel, targetChars, outputType: "letter" }),
+            });
+            const generationResult = isLocalFallbackEligible
+                ? await generateWithLocalSolarFallback({
+                    prompt,
+                    validationOptions,
+                    localGenerateOnce: runLocalGeneration,
+                    solarGenerateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
+                        attempt,
+                        previousValidation,
+                        provider: "upstage",
+                        setProgress: (message) => updateStudent(student.id, "progress", message),
+                        run: () => fetchUpstageCompletion({ prompt: nextPrompt, targetChars, model: selectedModel, outputType: "letter" }),
+                    }),
+                })
+                : await generateWithSilentValidation({
+                    prompt,
+                    acceptLengthOnlyResult: !isUpstageSelected,
+                    preserveTextOnLengthRepair: isUpstageSelected,
+                    stripExpandedGradeLabels: isUpstageSelected,
+                    ...validationOptions,
+                    maxRepairAttempts: 2,
+                    generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
                     attempt,
                     previousValidation,
-                    provider: "openai",
+                    provider: getGenerationProvider({ isNvidiaSelected, isUpstageSelected, hasOpenAIKey: Boolean(appliedOpenAIKey) }),
                     setProgress: (message) => updateStudent(student.id, "progress", message),
-                    run: () => fetchOpenAICompletion({ prompt: nextPrompt, apiKey: appliedOpenAIKey, targetChars, outputType: "letter" }),
-                }),
-            });
+                    run: () => isNvidiaSelected
+                        ? fetchNvidiaCompletion({ prompt: nextPrompt, targetChars, model: selectedModel, outputType: "letter" })
+                        : isUpstageSelected
+                            ? fetchUpstageCompletion({ prompt: nextPrompt, targetChars, model: selectedModel, outputType: "letter" })
+                        : appliedOpenAIKey
+                            ? fetchOpenAICompletion({ prompt: nextPrompt, apiKey: appliedOpenAIKey, targetChars, model: selectedOpenAIModel, outputType: "letter" })
+                            : fetchStream({ prompt: nextPrompt, model: selectedModel, targetChars, outputType: "letter" }),
+                    }),
+                });
 
             if (generationResult.repaired) {
                 console.log(`[내부 검증] 학생 ${student.id}: ${generationResult.attempts}회 시도 후 규칙 보정`);
@@ -269,6 +335,7 @@ ${lengthInstruction}
             }
 
             const result = generationResult.text;
+            updateStudent(student.id, "fallbackNotice", getSolarFallbackNotice(generationResult));
             updateStudent(student.id, "result", result);
             updateStudent(student.id, "status", "success");
             updateStudent(student.id, "progress", "");
@@ -459,6 +526,19 @@ ${lengthInstruction}
                             />
                         </div>
 
+                        <div className="form-group" style={{ marginBottom: 0 }}>
+                            <label className="form-label">AI 모델</label>
+                            <select
+                                value={selectedModel}
+                                onChange={(e) => setSelectedModel(e.target.value)}
+                                className="form-select"
+                            >
+                                {AVAILABLE_MODELS.map((m) => (
+                                    <option key={m.id} value={m.id}>{getModelOptionLabel(m)}</option>
+                                ))}
+                            </select>
+                        </div>
+
                         <OpenAIKeyControl
                             openAIKeyInput={openAIKeyInput}
                             setOpenAIKeyInput={setOpenAIKeyInput}
@@ -466,7 +546,39 @@ ${lengthInstruction}
                             clearOpenAIKey={clearOpenAIKey}
                             isOpenAIKeyApplied={isOpenAIKeyApplied}
                             maskedOpenAIKey={maskedOpenAIKey}
+                            selectedOpenAIModel={selectedOpenAIModel}
+                            setSelectedOpenAIModel={setSelectedOpenAIModel}
+                            usesUpstageModel={isUpstageSelected}
                         />
+
+                        <label
+                            className="form-label"
+                            style={{
+                                display: 'flex',
+                                alignItems: 'flex-start',
+                                gap: '10px',
+                                padding: '12px',
+                                border: '1px solid #fed7aa',
+                                borderRadius: '8px',
+                                backgroundColor: '#fff7ed',
+                                cursor: 'pointer',
+                                lineHeight: 1.45
+                            }}
+                        >
+                            <input
+                                type="checkbox"
+                                checked={useWebSearchContext}
+                                onChange={(e) => setUseWebSearchContext(e.target.checked)}
+                                style={{ marginTop: '3px', flexShrink: 0 }}
+                            />
+                            <span>
+                                <strong>가정통신문 키워드 웹 검색 보강</strong>
+                                <br />
+                                <span style={{ color: '#6b7280', fontSize: '0.8rem', fontWeight: 400 }}>
+                                    강조 키워드를 검색해 방학 생활 지도와 가정 조언의 표현 맥락을 보강합니다.
+                                </span>
+                            </span>
+                        </label>
 
                         <div className="flex gap-2 mt-auto">
                             <button
@@ -638,6 +750,12 @@ ${lengthInstruction}
                                                 )}
                                             </button>
                                         </div>
+                                    )}
+
+                                    {student.result && student.fallbackNotice && (
+                                        <p className="fallback-notice" role="status">
+                                            {student.fallbackNotice}
+                                        </p>
                                     )}
                                 </div>
                             </div>

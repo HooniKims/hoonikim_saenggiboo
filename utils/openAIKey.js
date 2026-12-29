@@ -1,13 +1,25 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { DEFAULT_OPENAI_MODEL, normalizeOpenAIModel } from "./openAIFetch";
 
 const OPENAI_API_KEY_STORAGE_KEY = "hoonikim_openai_api_key";
+const OPENAI_MODEL_STORAGE_KEY = "hoonikim_openai_model";
 const OPENAI_API_KEY_EVENT = "hoonikim-openai-api-key-updated";
 
 function readStoredKey() {
     if (typeof window === "undefined") return "";
     return window.localStorage.getItem(OPENAI_API_KEY_STORAGE_KEY) || "";
+}
+
+function readStoredModel() {
+    if (typeof window === "undefined") return DEFAULT_OPENAI_MODEL;
+    const storedModel = window.localStorage.getItem(OPENAI_MODEL_STORAGE_KEY);
+    const normalizedModel = normalizeOpenAIModel(storedModel);
+    if (storedModel !== normalizedModel) {
+        window.localStorage.setItem(OPENAI_MODEL_STORAGE_KEY, normalizedModel);
+    }
+    return normalizedModel;
 }
 
 function notifyKeyUpdated() {
@@ -23,12 +35,15 @@ export function maskOpenAIKey(apiKey) {
 export function useOpenAIKey() {
     const [openAIKeyInput, setOpenAIKeyInput] = useState("");
     const [appliedOpenAIKey, setAppliedOpenAIKey] = useState("");
+    const [selectedOpenAIModel, setSelectedOpenAIModelState] = useState(DEFAULT_OPENAI_MODEL);
 
     useEffect(() => {
         const syncSettings = () => {
             const storedKey = readStoredKey();
+            const storedModel = readStoredModel();
             setAppliedOpenAIKey(storedKey);
             setOpenAIKeyInput(storedKey);
+            setSelectedOpenAIModelState(storedModel);
         };
 
         syncSettings();
@@ -40,6 +55,13 @@ export function useOpenAIKey() {
             window.removeEventListener(OPENAI_API_KEY_EVENT, syncSettings);
         };
     }, []);
+
+    const setSelectedOpenAIModel = (modelId) => {
+        const nextModel = normalizeOpenAIModel(modelId);
+        window.localStorage.setItem(OPENAI_MODEL_STORAGE_KEY, nextModel);
+        setSelectedOpenAIModelState(nextModel);
+        notifyKeyUpdated();
+    };
 
     const applyOpenAIKey = () => {
         const trimmedKey = openAIKeyInput.trim();
@@ -68,6 +90,8 @@ export function useOpenAIKey() {
         openAIKeyInput,
         setOpenAIKeyInput,
         appliedOpenAIKey,
+        selectedOpenAIModel,
+        setSelectedOpenAIModel,
         applyOpenAIKey,
         clearOpenAIKey,
         isOpenAIKeyApplied: Boolean(appliedOpenAIKey),

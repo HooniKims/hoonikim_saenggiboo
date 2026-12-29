@@ -1,12 +1,4 @@
-﻿const PROVIDER_LABELS = {
-    openai: "OpenAI API",
-};
-
 const DEFAULT_SLEEP_MS = 350;
-
-function getProviderLabel(provider) {
-    return PROVIDER_LABELS[provider] || "AI 모델";
-}
 
 function wait(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -48,16 +40,17 @@ export async function runGenerationWithProgress({
         return run();
     }
 
-    const label = getProviderLabel(provider);
-    setProgress?.(`${label} 접속 중...`);
+    setProgress?.("AI 연결 중...");
     await sleep(stepDelayMs);
-    setProgress?.(`${label} 접속 완료, 생성 요청 중...`);
+    setProgress?.("AI 연결 완료, 생성 요청 중...");
     await sleep(stepDelayMs);
-    setProgress?.(`${label} 생성 중...`);
+    setProgress?.("AI로 생성 중...");
     return run();
 }
 
-export function getGenerationProvider({ hasOpenAIKey = false } = {}) {
+export function getGenerationProvider({ isNvidiaSelected = false, isUpstageSelected = false, hasOpenAIKey = false } = {}) {
+    if (isNvidiaSelected) return "nvidia";
+    if (isUpstageSelected) return "upstage";
     if (hasOpenAIKey) return "openai";
-    return "openai";
+    return "local";
 }
